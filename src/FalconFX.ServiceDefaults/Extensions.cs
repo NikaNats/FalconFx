@@ -16,23 +16,22 @@ namespace FalconFX.ServiceDefaults;
 /// </summary>
 public static class Extensions
 {
-    private const string HealthEndpointPath = "/health";
-    private const string AlivenessEndpointPath = "/alive";
+    internal const string HealthEndpointPath = "/health";
+    internal const string AlivenessEndpointPath = "/alive";
 
     /// <summary>
     ///     Maps default health check and liveness endpoints for HTTP web applications.
     /// </summary>
     public static WebApplication MapDefaultEndpoints(this WebApplication app)
     {
-        if (app.Environment.IsDevelopment())
-        {
-            app.MapHealthChecks(HealthEndpointPath);
+        // Health endpoints must exist in every environment so orchestrators can probe them.
+        // Bind them to an internal/management host or require authorization when exposed publicly.
+        app.MapHealthChecks(HealthEndpointPath);
 
-            app.MapHealthChecks(AlivenessEndpointPath, new HealthCheckOptions
-            {
-                Predicate = r => r.Tags.Contains("live")
-            });
-        }
+        app.MapHealthChecks(AlivenessEndpointPath, new HealthCheckOptions
+        {
+            Predicate = r => r.Tags.Contains("live")
+        });
 
         return app;
     }
@@ -81,8 +80,13 @@ public static class Extensions
             })
             .WithTracing(tracing =>
             {
+                // Sampling every order at 50k-1M ops/s creates GC/CPU pressure. Production
+                // samples 1% of new traces; downstream services follow the caller's decision
+                // so a trace is never half-recorded. Development keeps full traces.
                 if (builder.Environment.IsDevelopment())
                     tracing.SetSampler(new AlwaysOnSampler());
+                else
+                    tracing.SetSampler(new ParentBasedSampler(new TraceIdRatioBasedSampler(0.01)));
 
                 tracing.AddSource(builder.Environment.ApplicationName)
                     .AddSource(
