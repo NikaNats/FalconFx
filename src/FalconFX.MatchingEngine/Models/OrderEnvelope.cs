@@ -1,21 +1,54 @@
+using System.Diagnostics;
 using Confluent.Kafka;
+using FalconFX.Protos;
 
 namespace FalconFX.MatchingEngine.Models;
 
+/// <summary>Matching outcome reported back to the originating gRPC stream.</summary>
+public readonly record struct OrderAck(
+    long OrderId,
+    bool Accepted,
+    int RejectReason = 0,
+    string Message = "")
+{
+    /// <summary>
+    ///     Pre-trade risk rejections are reported as this value plus the RiskCheckResult, keeping
+    ///     them distinct from order book results (OrderResult), which use the range below it.
+    /// </summary>
+    public const int RiskRejectReasonBase = 100;
+}
+
 /// <summary>
-///     Carries an inbound order together with its originating Kafka offset so the
-///     consumer can store (and therefore commit) the offset only after the engine has
-///     matched the order and the resulting trades were handed to the producer.
+///     Carries an inbound order (or a cancel/skip instruction) together with its originating
+///     Kafka offset. Every mutation is executed on the single matching thread.
 /// </summary>
-/// <remarks>
-///     A null <see cref="Order" /> is a poison-pill skip marker. It must travel through
-///     the same FIFO channel as real orders so its offset is released only after every
-///     earlier order has been processed; storing it directly would let a crash commit
-///     past messages that are still queued.
-/// </remarks>
 public readonly record struct OrderEnvelope(
     Order? Order,
-    TopicPartitionOffset? KafkaOffset = null)
+    TopicPartitionOffset? KafkaOffset = null,
+    Action<OrderAck>? OnProcessed = null,
+    ActivityContext TraceContext = default,
+    OrderAction Action = OrderAction.New,
+    long CancelOrderId = 0,
+    string? CancelSymbol = null,
+    DeliveryWatermarkTracker.OrderAckTicket Ticket = default,
+    long CancelAccountId = 0)
 {
-    public static OrderEnvelope Skip(TopicPartitionOffset offset) => new(null, offset);
+    /// <summary>An envelope that changes nothing and only advances the delivery watermark.</summary>
+    public static OrderEnvelope Skip(
+        TopicPartitionOffset offset,
+        DeliveryWatermarkTracker.OrderAckTicket ticket = default)
+        => new(null, offset, Ticket: ticket);
+
+    /// <param name="orderId">Resting order to cancel.</param>
+    /// <param name="accountId">Account asking for the cancel; it must own the order.</param>
+    public static OrderEnvelope Cancel(
+        long orderId,
+        long accountId,
+        string? symbol = null,
+        TopicPartitionOffset? kafkaOffset = null,
+        Action<OrderAck>? onProcessed = null,
+        ActivityContext traceContext = default,
+        DeliveryWatermarkTracker.OrderAckTicket ticket = default)
+        => new(null, kafkaOffset, onProcessed, traceContext, OrderAction.Cancel, orderId, symbol, ticket,
+            accountId);
 }

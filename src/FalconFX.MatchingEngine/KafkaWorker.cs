@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using Confluent.Kafka;
 using FalconFX.MatchingEngine.Models;
+using FalconFX.MatchingEngine.Services;
 using FalconFX.Protos;
 using FalconFX.ServiceDefaults;
 using Google.Protobuf;
@@ -11,6 +13,8 @@ public sealed class KafkaWorker : BackgroundService
     private const string OrdersTopic = "orders";
     private const string TradesTopic = "trades";
     private const string ServiceName = "KafkaWorker";
+    private const int OffsetDrainIntervalMessages = 1_000;
+    private static readonly TimeSpan OffsetDrainIntervalTime = TimeSpan.FromMilliseconds(100);
 
     private readonly IConfiguration _config;
     private readonly IConsumer<Ignore, byte[]> _consumer;
@@ -37,16 +41,34 @@ public sealed class KafkaWorker : BackgroundService
         await KafkaUtils.EnsureTopicExistsAsync(_config, _logger, OrdersTopic).ConfigureAwait(false);
         await KafkaUtils.EnsureTopicExistsAsync(_config, _logger, TradesTopic).ConfigureAwait(false);
 
-        // CRITICAL: .Unwrap() makes ExecuteAsync await the actual async consumer loop.
-        // Without it BackgroundService believes startup finished immediately and the loop
-        // becomes a detached, unobserved task.
-        await Task.Factory.StartNew(
-                () => StartConsumerLoopAsync(_consumer, stoppingToken),
-                stoppingToken,
-                TaskCreationOptions.LongRunning,
-                TaskScheduler.Default)
-            .Unwrap()
+        // Matching stays closed until the restored snapshot is known to belong to this log.
+        await VerifySnapshotAsync(stoppingToken).ConfigureAwait(false);
+
+        // Ensure ExecuteAsync awaits the actual consumer loop rather than returning a detached task.
+        await Task.Run(() => StartConsumerLoopAsync(_consumer, stoppingToken), CancellationToken.None)
             .ConfigureAwait(false);
+    }
+
+    private async Task VerifySnapshotAsync(CancellationToken token)
+    {
+        const int maxAttempts = 10;
+        for (var attempt = 1;; attempt++)
+        {
+            try
+            {
+                var topicId = await KafkaUtils.GetTopicIdAsync(_config, OrdersTopic, token).ConfigureAwait(false);
+                _engine.VerifySnapshotSource(
+                    topicId,
+                    partition => _consumer.QueryWatermarkOffsets(partition, TimeSpan.FromSeconds(10)));
+                return;
+            }
+            catch (KafkaException ex) when (attempt < maxAttempts)
+            {
+                // Metadata of a just-created topic can take a moment to reach the broker we ask.
+                _logger.LogKafkaTransientError(ex.Error.Reason);
+                await Task.Delay(TimeSpan.FromSeconds(1), token).ConfigureAwait(false);
+            }
+        }
     }
 
     private async Task StartConsumerLoopAsync(IConsumer<Ignore, byte[]> consumer, CancellationToken token)
@@ -54,51 +76,53 @@ public sealed class KafkaWorker : BackgroundService
         consumer.Subscribe(OrdersTopic);
         _logger.LogConsumerLoopStarted();
 
+        var sinceLastDrain = 0;
+        var drainClock = Stopwatch.StartNew();
+
+        // CRITICAL: drain inside the hot consume loop so offsets are stored continuously under
+        // sustained load and queues never grow unboundedly.
+        void DrainIfDue(bool force)
+        {
+            if (!force && ++sinceLastDrain < OffsetDrainIntervalMessages &&
+                drainClock.Elapsed < OffsetDrainIntervalTime)
+                return;
+
+            DrainProcessedOffsets(consumer);
+            sinceLastDrain = 0;
+            drainClock.Restart();
+        }
+
         try
         {
             while (!token.IsCancellationRequested)
             {
-                DrainProcessedOffsets(consumer);
+                DrainIfDue(force: true);
 
                 try
                 {
                     var result = consumer.Consume(TimeSpan.FromMilliseconds(10));
-                    if (result?.Message?.Value is null) continue;
 
                     while (result?.Message?.Value is not null && !token.IsCancellationRequested)
                     {
-                        SubmitOrderRequest protoReq;
-                        try
+                        // Multi-partition safe: check the snapshot boundary for EVERY consumed
+                        // message, including ones arriving from other partitions inside this
+                        // tight loop. Resting orders restored from disk are not double-counted.
+                        if (_engine.LoadedSnapshotOffsets.TryGetValue(result.TopicPartition, out var snapshotOffset) &&
+                            result.Offset.Value <= snapshotOffset)
                         {
-                            protoReq = SubmitOrderRequest.Parser.ParseFrom(result.Message.Value);
-                        }
-                        catch (InvalidProtocolBufferException ex)
-                        {
-                            // Poison pill: skip it instead of taking the whole consumer down.
-                            // The skip marker goes through the engine's FIFO channel so its
-                            // offset is stored only after all earlier orders were processed.
-                            _logger.LogKafkaBadMessage(ex.Message);
-                            var skipEnvelope = OrderEnvelope.Skip(result.TopicPartitionOffset);
-                            if (!_engine.TryEnqueueOrder(skipEnvelope))
-                                await _engine.EnqueueOrderAsync(skipEnvelope, token).ConfigureAwait(false);
+                            var replayFrom = snapshotOffset + 1;
+                            _logger.LogReplayingFromSnapshot(result.TopicPartition, replayFrom);
+                            consumer.Seek(new TopicPartitionOffset(result.TopicPartition, replayFrom));
                             result = consumer.Consume(TimeSpan.Zero);
                             continue;
                         }
 
-                        var order = new Order(
-                            protoReq.Id,
-                            (OrderSide)protoReq.Side,
-                            protoReq.Price,
-                            protoReq.Quantity);
-
-                        // The offset travels with the order; it is only stored once the
-                        // engine has matched it and handed the trades to the producer.
-                        var envelope = new OrderEnvelope(order, result.TopicPartitionOffset);
-
+                        var envelope = ToEnvelope(result);
                         if (!_engine.TryEnqueueOrder(envelope))
                             await _engine.EnqueueOrderAsync(envelope, token).ConfigureAwait(false);
 
                         result = consumer.Consume(TimeSpan.Zero);
+                        DrainIfDue(force: false);
                     }
                 }
                 catch (ConsumeException ex)
@@ -106,7 +130,7 @@ public sealed class KafkaWorker : BackgroundService
                     if (ex.Error.IsFatal)
                     {
                         _logger.LogKafkaFatalError(ex.Error.Reason);
-                        throw; // surface fatal error to the host
+                        throw;
                     }
 
                     _logger.LogKafkaTransientError(ex.Error.Reason);
@@ -120,6 +144,27 @@ public sealed class KafkaWorker : BackgroundService
         }
         finally
         {
+            // Coordinate shutdown: stop accepting input, let the engine drain everything it
+            // already accepted, THEN drain offsets and close the consumer.
+            _engine.CompleteInput();
+            try
+            {
+                await _engine.MatchingCompletion.WaitAsync(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                _logger.LogShutdownWarning("Timed out waiting for EngineWorker to drain during shutdown.");
+            }
+            catch (OperationCanceledException)
+            {
+                // Host is tearing down; still perform best-effort drain/close below.
+            }
+            catch (Exception ex)
+            {
+                // An engine fault must not skip the final drain/commit/close sequence.
+                _logger.LogShutdownWarning($"Engine faulted during shutdown: {ex.Message}");
+            }
+
             DrainProcessedOffsets(consumer);
 
             try
@@ -144,20 +189,64 @@ public sealed class KafkaWorker : BackgroundService
         }
     }
 
+    /// <summary>
+    ///     Parses and validates one order message. The delivery ticket is created here, in strict
+    ///     Kafka consumption order, before any shard can process the envelope out of order.
+    ///     Messages that cannot be executed become skip envelopes, so their offsets are stored
+    ///     only after all earlier orders were processed.
+    /// </summary>
+    private OrderEnvelope ToEnvelope(ConsumeResult<Ignore, byte[]> result)
+    {
+        var offset = result.TopicPartitionOffset;
+        var ticket = _engine.WatermarkTracker.CreateTicket(offset);
+
+        SubmitOrderRequest request;
+        try
+        {
+            request = SubmitOrderRequest.Parser.ParseFrom(result.Message.Value);
+        }
+        catch (InvalidProtocolBufferException ex)
+        {
+            _logger.LogKafkaBadMessage(ex.Message);
+            return OrderEnvelope.Skip(offset, ticket);
+        }
+
+        if (OrderRequestValidator.Validate(request) is { } error)
+        {
+            _logger.LogKafkaInvalidOrder(request.Id, error);
+            return OrderEnvelope.Skip(offset, ticket);
+        }
+
+        var traceContext = KafkaTracing.Extract(result.Message.Headers);
+
+        if (request.Action == OrderAction.Cancel)
+            return OrderEnvelope.Cancel(
+                request.Id,
+                request.AccountId,
+                request.Symbol,
+                offset,
+                traceContext: traceContext,
+                ticket: ticket);
+
+        var order = new Order(
+            request.Id,
+            (OrderSide)request.Side,
+            request.Price,
+            request.Quantity,
+            request.AccountId,
+            request.Symbol,
+            (OrderExecutionType)request.OrderType);
+
+        // The offset travels with the order; it is stored only once the engine has matched it
+        // and all trades were delivery-confirmed.
+        return new OrderEnvelope(order, offset, TraceContext: traceContext, Ticket: ticket);
+    }
+
     private void DrainProcessedOffsets(IConsumer<Ignore, byte[]> consumer)
     {
-        while (_engine.TryDequeueProcessedOffset(out var tpo))
-        {
-            try
-            {
-                // StoreOffset expects the next offset to read (offset + 1)
-                consumer.StoreOffset(new TopicPartitionOffset(tpo.TopicPartition, tpo.Offset + 1));
-            }
-            catch (KafkaException ex)
-            {
-                _logger.LogKafkaTransientError($"StoreOffset failed: {ex.Error.Reason}");
-            }
-        }
+        // A single contiguous watermark covers every envelope (skip, cancel, rejection and
+        // trade-producing orders), so no later offset can ever leapfrog an earlier one.
+        _engine.DrainDeliveryWatermarks(consumer, _logger);
     }
 }
 
@@ -183,6 +272,17 @@ internal static partial class KafkaWorkerLogExtensions
         Message = "Discarding unparsable order message: {Reason}")]
     public static partial void LogKafkaBadMessage(this ILogger logger, string reason);
 
+    [LoggerMessage(EventId = 207, Level = LogLevel.Information,
+        Message = "Replaying orders from snapshot boundary {Partition} @ {Offset}")]
+    public static partial void LogReplayingFromSnapshot(this ILogger logger, TopicPartition partition, Offset offset);
+
     [LoggerMessage(EventId = 208, Level = LogLevel.Information, Message = "🛑 {ServiceName} stopped gracefully.")]
     public static partial void LogKafkaWorkerStopped(this ILogger logger, string serviceName);
+
+    [LoggerMessage(EventId = 209, Level = LogLevel.Warning, Message = "Kafka shutdown: {Message}")]
+    public static partial void LogShutdownWarning(this ILogger logger, string message);
+
+    [LoggerMessage(EventId = 210, Level = LogLevel.Error,
+        Message = "Discarding invalid order {OrderId}: {Reason}")]
+    public static partial void LogKafkaInvalidOrder(this ILogger logger, long orderId, string reason);
 }

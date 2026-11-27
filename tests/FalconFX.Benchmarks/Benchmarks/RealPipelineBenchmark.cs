@@ -29,7 +29,9 @@ public class RealPipelineBenchmark
             if (Interlocked.Increment(ref observedTrades) >= expectedTrades)
                 allTradesProduced.TrySetResult();
         });
-        var engineWorker = new EngineWorker(NullLogger<EngineWorker>.Instance, kafkaProducer);
+        // Snapshots off: the benchmark must neither load nor leave behind order book state.
+        var engineWorker = new EngineWorker(
+            NullLogger<EngineWorker>.Instance, kafkaProducer, enableSnapshot: false);
 
         using var cts = new CancellationTokenSource();
         await engineWorker.StartAsync(cts.Token).ConfigureAwait(false);
@@ -47,10 +49,15 @@ public class RealPipelineBenchmark
         for (var i = 0; i < totalOrders / 2; i++)
         {
             var buyReq = SubmitOrderRequest.Parser.ParseFrom(buyBytes);
-            engineWorker.EnqueueOrder(new Order(buyReq.Id, (OrderSide)buyReq.Side, buyReq.Price, buyReq.Quantity));
+            // The async enqueue applies back-pressure when the bounded queue is full.
+            await engineWorker.EnqueueOrderAsync(
+                    new Order(buyReq.Id, (OrderSide)buyReq.Side, buyReq.Price, buyReq.Quantity))
+                .ConfigureAwait(false);
 
             var sellReq = SubmitOrderRequest.Parser.ParseFrom(sellBytes);
-            engineWorker.EnqueueOrder(new Order(sellReq.Id, (OrderSide)sellReq.Side, sellReq.Price, sellReq.Quantity));
+            await engineWorker.EnqueueOrderAsync(
+                    new Order(sellReq.Id, (OrderSide)sellReq.Side, sellReq.Price, sellReq.Quantity))
+                .ConfigureAwait(false);
         }
 
         // The producer callback completes the benchmark: this measures real work only.

@@ -180,4 +180,91 @@ public class OrderBookTests
 
         Assert.Equal(OrderResult.Rejected_PoolExhausted, result);
     }
+
+    [Fact]
+    public void IOC_Order_ShouldRespectLimitPrice_AndCancelUnfilledRemainder()
+    {
+        var book = new OrderBook();
+        var trades = new List<Trade>();
+
+        book.ProcessOrder(new Order(1, OrderSide.Sell, 100, 5), _ => { });
+        book.ProcessOrder(new Order(2, OrderSide.Sell, 105, 10), _ => { });
+
+        // IOC Buy 10 @ 100: fills 5 @ 100, must not fill @ 105, must not rest the remainder.
+        var ioc = new Order(3, OrderSide.Buy, 100, 10,
+            executionType: OrderExecutionType.ImmediateOrCancel);
+        var result = book.ProcessOrder(ioc, t => trades.Add(t));
+
+        Assert.Equal(OrderResult.Success, result);
+        Assert.Single(trades);
+        Assert.Equal(5, trades[0].Quantity);
+        Assert.Equal(100, trades[0].Price);
+
+        var (bids, asks) = book.GetDepths();
+        Assert.Equal(0, bids);
+        Assert.Equal(1, asks);
+    }
+
+    [Fact]
+    public void Market_Order_WithZeroPrice_ShouldSweepAcrossAllLevels_AndCancelRemainder()
+    {
+        var book = new OrderBook();
+        var trades = new List<Trade>();
+
+        book.ProcessOrder(new Order(1, OrderSide.Sell, 100, 5), _ => { });
+        book.ProcessOrder(new Order(2, OrderSide.Sell, 108, 5), _ => { });
+
+        var market = new Order(3, OrderSide.Buy, price: 0, quantity: 15,
+            executionType: OrderExecutionType.Market);
+        var result = book.ProcessOrder(market, t => trades.Add(t));
+
+        Assert.Equal(OrderResult.Success, result);
+        Assert.Equal(2, trades.Count);
+        Assert.Equal(0, book.GetDepths().BidCount);
+        Assert.Equal(0, book.GetDepths().AskCount);
+    }
+
+    [Fact]
+    public void CancelOrder_ShouldRemoveRestingOrderAndReturnItsPoolSlot()
+    {
+        var book = new OrderBook(90, 110, 2);
+
+        Assert.Equal(OrderResult.Success,
+            book.ProcessOrder(new Order(1, OrderSide.Buy, 95, 10), _ => { }));
+        Assert.True(book.CancelOrder(1));
+        Assert.Equal(0, book.GetDepths().BidCount);
+        Assert.False(book.CancelOrder(1), "cancelling twice must be a no-op");
+
+        // The returned slot must be immediately reusable.
+        Assert.Equal(OrderResult.Success,
+            book.ProcessOrder(new Order(2, OrderSide.Buy, 96, 10), _ => { }));
+    }
+
+    [Fact]
+    public void DuplicateOrderId_ShouldBeRejected()
+    {
+        var book = new OrderBook();
+        Assert.Equal(OrderResult.Success,
+            book.ProcessOrder(new Order(1, OrderSide.Buy, 95, 10), _ => { }));
+
+        Assert.Equal(OrderResult.Rejected_DuplicateOrderId,
+            book.ProcessOrder(new Order(1, OrderSide.Buy, 96, 10), _ => { }));
+    }
+
+    [Fact]
+    public void SelfTradePrevention_ShouldCancelRestingMakerWithoutATrade()
+    {
+        var book = new OrderBook();
+        var trades = new List<Trade>();
+
+        Assert.Equal(OrderResult.Success,
+            book.ProcessOrder(new Order(1, OrderSide.Sell, 100, 10, accountId: 7), t => trades.Add(t)));
+
+        Assert.Equal(OrderResult.Success,
+            book.ProcessOrder(new Order(2, OrderSide.Buy, 100, 10, accountId: 7), t => trades.Add(t)));
+
+        Assert.Empty(trades);
+        Assert.Equal(0, book.GetDepths().AskCount);
+        Assert.Equal(1, book.GetDepths().BidCount);
+    }
 }

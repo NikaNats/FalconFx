@@ -1,0 +1,149 @@
+using System.Security.Cryptography;
+using System.Text;
+using Confluent.Kafka;
+
+namespace FalconFX.MatchingEngine;
+
+/// <summary>
+///     On-disk snapshot format and atomic persistence:
+///     <c>magic | version | sourceId | offsets | books | SHA-256</c>.
+///     The hash detects corruption, not tampering: protect the directory with file permissions.
+/// </summary>
+internal sealed class SnapshotStore(string directory)
+{
+    private const string FileName = "orderbook.snapshot.bin";
+    private const uint Magic = 0x50534646; // "FFSP"
+    private const int Version = 2;
+    private const int HashLength = 32;
+
+    public string Path { get; } = System.IO.Path.Combine(directory, FileName);
+
+    /// <summary>
+    ///     Serializes the books into <paramref name="buffer" /> (reused between snapshots). This is
+    ///     the only part that has to run on the matching thread.
+    /// </summary>
+    public static void Serialize(
+        MemoryStream buffer,
+        string sourceId,
+        IReadOnlyDictionary<TopicPartition, long> offsets,
+        IReadOnlyCollection<KeyValuePair<string, OrderBook>> books)
+    {
+        buffer.SetLength(0);
+
+        using var writer = new BinaryWriter(buffer, Encoding.UTF8, leaveOpen: true);
+        writer.Write(Magic);
+        writer.Write(Version);
+        writer.Write(sourceId);
+
+        writer.Write(offsets.Count);
+        foreach (var (partition, offset) in offsets)
+        {
+            writer.Write(partition.Topic);
+            writer.Write(partition.Partition);
+            writer.Write(offset);
+        }
+
+        writer.Write(books.Count);
+        foreach (var (symbol, book) in books)
+        {
+            writer.Write(symbol);
+            book.WriteSnapshot(writer);
+        }
+    }
+
+    /// <summary>Hashes, writes, fsyncs and atomically renames. Safe to run off the matching thread.</summary>
+    public void Persist(MemoryStream buffer)
+    {
+        var payload = buffer.GetBuffer().AsSpan(0, (int)buffer.Length);
+        Span<byte> hash = stackalloc byte[HashLength];
+        SHA256.HashData(payload, hash);
+
+        var temporary = Path + ".tmp";
+        try
+        {
+            using (var file = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                file.Write(payload);
+                file.Write(hash);
+                file.Flush(flushToDisk: true);
+            }
+
+            File.Move(temporary, Path, overwrite: true);
+        }
+        finally
+        {
+            try
+            {
+                if (File.Exists(temporary)) File.Delete(temporary);
+            }
+            catch (IOException)
+            {
+                // Best-effort cleanup
+            }
+        }
+    }
+
+    /// <summary>
+    ///     Verifies integrity and restores the books. Returns false when there is no snapshot;
+    ///     throws when one exists but cannot be restored completely.
+    /// </summary>
+    public bool TryLoad(
+        Func<string, OrderBook?> bookFor,
+        out string sourceId,
+        out Dictionary<TopicPartition, long> offsets)
+    {
+        sourceId = "";
+        offsets = new Dictionary<TopicPartition, long>();
+        if (!File.Exists(Path)) return false;
+
+        var bytes = File.ReadAllBytes(Path);
+        if (bytes.Length < HashLength)
+            throw new InvalidDataException("Snapshot file is truncated.");
+
+        var payloadLength = bytes.Length - HashLength;
+        Span<byte> actualHash = stackalloc byte[HashLength];
+        SHA256.HashData(bytes.AsSpan(0, payloadLength), actualHash);
+        if (!CryptographicOperations.FixedTimeEquals(actualHash, bytes.AsSpan(payloadLength)))
+            throw new InvalidDataException("Snapshot SHA-256 integrity check failed.");
+
+        using var stream = new MemoryStream(bytes, 0, payloadLength, writable: false);
+        using var reader = new BinaryReader(stream, Encoding.UTF8);
+
+        // Version 1 files have no header and start with the (small) offset count. They are still
+        // read so that upgrading the engine does not drop resting orders.
+        var offsetCount = reader.ReadInt32();
+        if (unchecked((uint)offsetCount) == Magic)
+        {
+            if (reader.ReadInt32() != Version)
+                throw new InvalidDataException("Snapshot format is not supported by this version.");
+
+            sourceId = reader.ReadString();
+            offsetCount = reader.ReadInt32();
+        }
+
+        for (var i = 0; i < offsetCount; i++)
+        {
+            var topic = reader.ReadString();
+            var partition = reader.ReadInt32();
+            var offset = reader.ReadInt64();
+            offsets[new TopicPartition(topic, partition)] = offset;
+        }
+
+        var bookCount = reader.ReadInt32();
+        for (var i = 0; i < bookCount; i++)
+        {
+            var symbol = reader.ReadString();
+            var book = bookFor(symbol)
+                       ?? throw new InvalidDataException($"Snapshot contains unknown symbol '{symbol}'.");
+            book.LoadSnapshot(reader);
+        }
+
+        return true;
+    }
+
+    /// <summary>Moves a rejected snapshot aside so it is kept for investigation but never reloaded.</summary>
+    public void Quarantine()
+    {
+        if (File.Exists(Path)) File.Move(Path, Path + ".stale", overwrite: true);
+    }
+}

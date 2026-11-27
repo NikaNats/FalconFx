@@ -1,0 +1,97 @@
+using System.Numerics;
+using System.Runtime.CompilerServices;
+
+namespace FalconFX.MatchingEngine;
+
+/// <summary>
+///     Three-level 64-bit hierarchical bitset supporting up to 262,144 (64³) price levels.
+///     Set/Clear/FindMin/FindMax are all strict O(1), using hardware TZCNT/LZCNT.
+/// </summary>
+public sealed class PriceLevelBitset
+{
+    public const int MaxPriceLevels = 262_144;
+
+    private readonly ulong[] _l0;
+    private readonly ulong[] _l1;
+    private ulong _l2;
+
+    public PriceLevelBitset(int priceLevels)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(priceLevels, 0);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(priceLevels, MaxPriceLevels);
+
+        var l0Len = (priceLevels + 63) >> 6;
+        var l1Len = (l0Len + 63) >> 6;
+        _l0 = new ulong[l0Len];
+        _l1 = new ulong[l1Len];
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Set(int index)
+    {
+        var l0Idx = index >> 6;
+        _l0[l0Idx] |= 1UL << (index & 63);
+
+        var l1Idx = l0Idx >> 6;
+        _l1[l1Idx] |= 1UL << (l0Idx & 63);
+
+        _l2 |= 1UL << l1Idx;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Clear(int index)
+    {
+        var l0Idx = index >> 6;
+        if ((_l0[l0Idx] &= ~(1UL << (index & 63))) != 0)
+            return;
+
+        var l1Idx = l0Idx >> 6;
+        if ((_l1[l1Idx] &= ~(1UL << (l0Idx & 63))) != 0)
+            return;
+
+        _l2 &= ~(1UL << l1Idx);
+    }
+
+    /// <summary>O(1) lowest set price index (Best Ask).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public int FindMin()
+    {
+        if (_l2 == 0) return -1;
+        var l1Idx = BitOperations.TrailingZeroCount(_l2);
+        var l0Idx = (l1Idx << 6) + BitOperations.TrailingZeroCount(_l1[l1Idx]);
+        return (l0Idx << 6) + BitOperations.TrailingZeroCount(_l0[l0Idx]);
+    }
+
+    /// <summary>O(1) highest set price index (Best Bid).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public int FindMax()
+    {
+        if (_l2 == 0) return -1;
+        var l1Idx = 63 - BitOperations.LeadingZeroCount(_l2);
+        var l0Idx = (l1Idx << 6) + (63 - BitOperations.LeadingZeroCount(_l1[l1Idx]));
+        return (l0Idx << 6) + (63 - BitOperations.LeadingZeroCount(_l0[l0Idx]));
+    }
+
+    /// <summary>Invokes <paramref name="onLevel" /> for every active price index, ascending.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void ForEachSetIndexAscending(Action<int> onLevel)
+    {
+        for (var w = 0; w < _l0.Length; w++)
+        {
+            var word = _l0[w];
+            while (word != 0)
+            {
+                var bit = BitOperations.TrailingZeroCount(word);
+                onLevel((w << 6) + bit);
+                word &= word - 1; // clear lowest set bit
+            }
+        }
+    }
+
+    public void Reset()
+    {
+        Array.Clear(_l0);
+        Array.Clear(_l1);
+        _l2 = 0;
+    }
+}

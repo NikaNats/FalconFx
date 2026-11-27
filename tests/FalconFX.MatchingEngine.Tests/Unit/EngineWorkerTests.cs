@@ -9,35 +9,37 @@ namespace FalconFX.MatchingEngine.Tests.Unit;
 
 public class EngineWorkerTests
 {
+    private static void AcknowledgeProduce(IProducer<long, TradeExecuted> producer, Action? onProduce = null)
+        => producer
+            .When(p => p.Produce(
+                Arg.Any<string>(),
+                Arg.Any<Message<long, TradeExecuted>>(),
+                Arg.Any<Action<DeliveryReport<long, TradeExecuted>>>()))
+            .Do(call =>
+            {
+                // Delivery reports are what release the inbound Kafka offset in production.
+                call.Arg<Action<DeliveryReport<long, TradeExecuted>>>()?.Invoke(DeliveryReportFactory.Success());
+                onProduce?.Invoke();
+            });
+
     [Fact]
     public async Task EngineWorker_ShouldProcessOrders_AndPublishTradesToKafka()
     {
         // Arrange: Mock the typed Kafka producer required by EngineWorker
         var kafkaProducer = Substitute.For<IProducer<long, TradeExecuted>>();
-        var logger = NullLogger<EngineWorker>.Instance;
-        // Deterministic ID for the assertion below; production seeds from the clock.
-        var engineWorker = new EngineWorker(logger, kafkaProducer, initialTradeId: 0);
+        var engineWorker = new EngineWorker(
+            NullLogger<EngineWorker>.Instance, kafkaProducer, initialTradeId: 0, enableSnapshot: false);
 
-        // Deterministic completion instead of an arbitrary Task.Delay
         var tradeProduced = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        kafkaProducer
-            .When(p => p.Produce(
-                Arg.Any<string>(),
-                Arg.Any<Message<long, TradeExecuted>>(),
-                Arg.Any<Action<DeliveryReport<long, TradeExecuted>>>()))
-            .Do(_ => tradeProduced.TrySetResult());
+        AcknowledgeProduce(kafkaProducer, () => tradeProduced.TrySetResult());
 
         using var cts = new CancellationTokenSource();
-
-        // Act
         await engineWorker.StartAsync(cts.Token);
 
-        // Enqueue 2 matching orders
         engineWorker.EnqueueOrder(new Order(1, OrderSide.Sell, 100, 10));
         engineWorker.EnqueueOrder(new Order(2, OrderSide.Buy, 100, 10));
 
         await tradeProduced.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
-
         await engineWorker.StopAsync(cts.Token);
 
         // Assert: Verify Kafka Producer invocation with typed TradeExecuted message
@@ -55,12 +57,12 @@ public class EngineWorkerTests
     }
 
     [Fact]
-    public async Task EngineWorker_ShouldSeedTradeIdsFromClock_SoRestartsDoNotReusePersistedIds()
+    public async Task EngineWorker_ShouldGenerateSnowflakeTradeIds_UniqueAcrossRestarts()
     {
-        // Without a time-based seed a restarted engine would reuse TradeId 1, 2, 3... and
-        // PostgreSQL's ON CONFLICT ("TradeId") DO NOTHING would silently drop every trade.
+        // Wall-clock*1e6 IDs collide across nodes and NTP drift; Snowflake IDs do not.
         var kafkaProducer = Substitute.For<IProducer<long, TradeExecuted>>();
-        var engineWorker = new EngineWorker(NullLogger<EngineWorker>.Instance, kafkaProducer);
+        var engineWorker = new EngineWorker(
+            NullLogger<EngineWorker>.Instance, kafkaProducer, enableSnapshot: false);
 
         var producedTradeId = new TaskCompletionSource<long>(TaskCreationOptions.RunContinuationsAsynchronously);
         kafkaProducer
@@ -68,11 +70,14 @@ public class EngineWorkerTests
                 Arg.Any<string>(),
                 Arg.Any<Message<long, TradeExecuted>>(),
                 Arg.Any<Action<DeliveryReport<long, TradeExecuted>>>()))
-            .Do(call => producedTradeId.TrySetResult(
-                call.Arg<Message<long, TradeExecuted>>().Value.Id));
+            .Do(call =>
+            {
+                var message = call.Arg<Message<long, TradeExecuted>>();
+                producedTradeId.TrySetResult(message.Value.Id);
+                call.Arg<Action<DeliveryReport<long, TradeExecuted>>>()?.Invoke(DeliveryReportFactory.Success());
+            });
 
         using var cts = new CancellationTokenSource();
-
         await engineWorker.StartAsync(cts.Token);
         engineWorker.EnqueueOrder(new Order(1, OrderSide.Sell, 100, 10));
         engineWorker.EnqueueOrder(new Order(2, OrderSide.Buy, 100, 10));
@@ -81,18 +86,19 @@ public class EngineWorkerTests
             TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
         await engineWorker.StopAsync(cts.Token);
 
-        // Seed = Unix milliseconds * 1_000_000, which exceeds 1e18 for any date after 2001.
-        tradeId.Should().BeGreaterThan(1_000_000_000_000_000_000L);
+        // Snowflake epoch is 2025-01-01 with a 22-bit low section: ~1e17 in 2026.
+        tradeId.Should().BeGreaterThan(1_000_000_000_000_000L);
     }
 
     [Fact]
-    public async Task EngineWorker_ShouldReleaseSkippedOffset_InFifoOrderBehindEarlierOrders()
+    public async Task EngineWorker_ShouldReleaseSkipAndDeliveryConfirmedOffsets()
     {
         // A poison-pill skip must not be stored ahead of orders that are still queued,
         // otherwise a crash can commit offsets past trades that were never produced.
         var kafkaProducer = Substitute.For<IProducer<long, TradeExecuted>>();
         var engineWorker = new EngineWorker(
-            NullLogger<EngineWorker>.Instance, kafkaProducer, initialTradeId: 0);
+            NullLogger<EngineWorker>.Instance, kafkaProducer, initialTradeId: 0, enableSnapshot: false);
+        AcknowledgeProduce(kafkaProducer);
 
         using var cts = new CancellationTokenSource();
         await engineWorker.StartAsync(cts.Token);
@@ -104,18 +110,79 @@ public class EngineWorkerTests
         engineWorker.TryEnqueueOrder(new OrderEnvelope(
             new Order(2, OrderSide.Buy, 100, 10), new TopicPartitionOffset(partition, 2)));
 
-        var offsets = new List<long>();
+        long watermark = -1;
         var deadline = DateTime.UtcNow.AddSeconds(5);
-        while (offsets.Count < 3 && DateTime.UtcNow < deadline)
+        while (DateTime.UtcNow < deadline)
         {
-            if (engineWorker.TryDequeueProcessedOffset(out var offset))
-                offsets.Add(offset.Offset.Value);
-            else
-                await Task.Delay(10, TestContext.Current.CancellationToken);
+            if (engineWorker.WatermarkTracker.ReadyOffsets.TryGetValue(partition, out var current))
+            {
+                watermark = current;
+                if (watermark == 2) break;
+            }
+
+            await Task.Delay(10, TestContext.Current.CancellationToken);
         }
 
         await engineWorker.StopAsync(cts.Token);
 
-        offsets.Should().Equal(0L, 1L, 2L);
+        // One contiguous watermark covers order 0 (resting), skip 1 and order 2 (matched).
+        watermark.Should().Be(2);
+    }
+
+    [Fact]
+    public async Task EngineWorker_ShardedMode_ShouldMatchAndDrainCleanly()
+    {
+        var producer = Substitute.For<IProducer<long, TradeExecuted>>();
+        using var engineWorker = new EngineWorker(
+            NullLogger<EngineWorker>.Instance, producer,
+            initialTradeId: 0, enableSnapshot: false, shardCount: 2);
+
+        var produced = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        producer
+            .When(p => p.Produce(
+                Arg.Any<string>(),
+                Arg.Any<Message<long, TradeExecuted>>(),
+                Arg.Any<Action<DeliveryReport<long, TradeExecuted>>>()))
+            .Do(call =>
+            {
+                call.Arg<Action<DeliveryReport<long, TradeExecuted>>>()
+                    ?.Invoke(DeliveryReportFactory.Success());
+                produced.TrySetResult();
+            });
+
+        using var cts = new CancellationTokenSource();
+        await engineWorker.StartAsync(cts.Token);
+
+        engineWorker.EnqueueOrder(new Order(1, OrderSide.Sell, 100, 10, symbol: "EURUSD"));
+        engineWorker.EnqueueOrder(new Order(2, OrderSide.Buy, 100, 10, symbol: "EURUSD"));
+
+        await produced.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        await engineWorker.StopAsync(cts.Token);
+
+        engineWorker.MatchingCompletion.IsCompletedSuccessfully.Should().BeTrue();
+        engineWorker.TradesMatched.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task EngineWorker_WhenIdleAndInputCompleted_ShouldDrainAndExitCleanly()
+    {
+        var kafkaProducer = Substitute.For<IProducer<long, TradeExecuted>>();
+        using var engineWorker = new EngineWorker(
+            NullLogger<EngineWorker>.Instance, kafkaProducer, initialTradeId: 0, enableSnapshot: false);
+
+        using var cts = new CancellationTokenSource();
+        await engineWorker.StartAsync(cts.Token);
+
+        // Allow the matching thread to enter the parked _inputSignal.Wait(10) state.
+        await Task.Delay(50, TestContext.Current.CancellationToken);
+
+        // Simulate KafkaWorker finishing its consume loop and completing the channel.
+        engineWorker.CompleteInput();
+
+        await engineWorker.MatchingCompletion.WaitAsync(
+            TimeSpan.FromSeconds(2), TestContext.Current.CancellationToken);
+
+        await engineWorker.StopAsync(CancellationToken.None);
+        engineWorker.MatchingCompletion.IsCompletedSuccessfully.Should().BeTrue();
     }
 }

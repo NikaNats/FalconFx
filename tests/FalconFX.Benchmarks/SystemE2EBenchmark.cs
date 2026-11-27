@@ -4,6 +4,7 @@ using Aspire.Hosting.Testing;
 using Confluent.Kafka;
 using FalconFX.AppHost;
 using FalconFX.Protos;
+using FalconFX.ServiceDefaults;
 using Google.Protobuf;
 using Npgsql;
 
@@ -95,6 +96,7 @@ public static class SystemE2EBenchmark
 
         var request = new SubmitOrderRequest { Quantity = 10 };
         var message = new Message<long, SubmitOrderRequest>();
+        var symbolKey = KafkaPartitioning.GetSymbolKey("EURUSD");
 
         // Kafka Consumer-ების მოთელვა
         Console.WriteLine("\n⏳ Waiting 5 seconds for Kafka Consumer Groups to stabilize (Cold Start Fix)...");
@@ -109,8 +111,9 @@ public static class SystemE2EBenchmark
             request.Id = i;
             request.Side = i % 2 == 0 ? 1 : 2; // Buy / Sell alternating
             request.Price = 100;
+            request.Symbol = "EURUSD";
 
-            message.Key = i;
+            message.Key = symbolKey;
             message.Value = request;
 
             producer.Produce("orders", message);
@@ -251,7 +254,14 @@ public static class SystemE2EBenchmark
             await using var conn = new NpgsqlConnection(csb.ConnectionString);
             await conn.OpenAsync().ConfigureAwait(false);
 
-            if (truncate)
+            // TRUNCATE is only safe against the ephemeral benchmark database created by
+            // AppHost when BENCHMARK_MODE=true. Never touch a developer's persistent volume.
+            var benchmarkMode = string.Equals(
+                Environment.GetEnvironmentVariable("BENCHMARK_MODE"),
+                "true",
+                StringComparison.OrdinalIgnoreCase);
+
+            if (truncate && benchmarkMode)
             {
                 await using var trunc = new NpgsqlCommand(
                     "TRUNCATE TABLE \"Trades\" RESTART IDENTITY;", conn);

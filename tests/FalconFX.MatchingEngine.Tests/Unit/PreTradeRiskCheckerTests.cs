@@ -22,6 +22,21 @@ public class PreTradeRiskCheckerTests
     }
 
     [Fact]
+    public void ValidateOrder_MarketOrderWithZeroPrice_ShouldValidateNotionalAgainstMarketPrice()
+    {
+        var ok = new Order(1, OrderSide.Buy, price: 0, quantity: 50,
+            executionType: OrderExecutionType.Market);
+        _riskChecker.ValidateOrder(in ok, currentMarketPrice: 100)
+            .Should().Be(RiskCheckResult.Passed);
+
+        // 200 * 80 = 16,000 > maxNotionalValue of 10,000.
+        var tooBig = new Order(2, OrderSide.Buy, price: 0, quantity: 80,
+            executionType: OrderExecutionType.Market);
+        _riskChecker.ValidateOrder(in tooBig, currentMarketPrice: 200)
+            .Should().Be(RiskCheckResult.Rejected_MaxNotionalValueExceeded);
+    }
+
+    [Fact]
     public void ValidateOrder_ExceedingQuantity_ShouldReturnRejected()
     {
         var order = new Order(1, OrderSide.Buy, 100, 150); // Quantity 150 > 100

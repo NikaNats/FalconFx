@@ -11,7 +11,9 @@ public enum OrderResult : byte
     Success = 0,
     Rejected_PriceOutOfRange = 1,
     Rejected_PoolExhausted = 2,
-    Rejected_InvalidOrder = 3
+    Rejected_InvalidOrder = 3,
+    Rejected_DuplicateOrderId = 4,
+    PartiallyFilled_PoolExhausted = 5
 }
 
 /// <summary>
@@ -26,8 +28,15 @@ public sealed class OrderBook
     private readonly (int Head, int Tail)[] _bids;
     private readonly long _minPrice;
 
+    // Pre-sized at construction: no dictionary growth allocations on the trading path.
+    private readonly PrimitiveOrderMap _orderIndex;
+
     private readonly OrderPool _pool;
     private readonly int _priceLevels;
+
+    // O(1) BBO tracking for ranges up to 262,144 levels; larger ranges keep the linear fallback.
+    private readonly PriceLevelBitset? _askBits;
+    private readonly PriceLevelBitset? _bidBits;
     private int _askLevelCount;
     private int _bestAskIndex;
 
@@ -41,21 +50,32 @@ public sealed class OrderBook
     ///     Initializes an OrderBook supporting price levels from minPrice to maxPrice.
     ///     Default price range supports simulation ticks [90..110].
     /// </summary>
-    public OrderBook(int poolSize = 10_000_000)
+    public OrderBook(int poolSize = 100_000)
         : this(90, 110, poolSize)
     {
     }
 
-    public OrderBook(long minPrice, long maxPrice, int poolSize = 10_000_000)
+    public OrderBook(long minPrice, long maxPrice, int poolSize = 100_000)
     {
         if (minPrice >= maxPrice)
             throw new ArgumentOutOfRangeException(nameof(minPrice), "minPrice must be less than maxPrice.");
 
+        // Guard against silent int32 truncation when the configured range exceeds int.MaxValue.
+        long levels = checked(maxPrice - minPrice + 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(levels, int.MaxValue);
+
         _minPrice = minPrice;
-        _priceLevels = (int)(maxPrice - minPrice + 1);
+        _priceLevels = (int)levels;
 
         _asks = new (int Head, int Tail)[_priceLevels];
         _bids = new (int Head, int Tail)[_priceLevels];
+        _orderIndex = new PrimitiveOrderMap(poolSize);
+
+        if (_priceLevels <= PriceLevelBitset.MaxPriceLevels)
+        {
+            _bidBits = new PriceLevelBitset(_priceLevels);
+            _askBits = new PriceLevelBitset(_priceLevels);
+        }
 
         _pool = new OrderPool(poolSize);
         Clear();
@@ -80,15 +100,25 @@ public sealed class OrderBook
             (incomingOrder.Side != OrderSide.Buy && incomingOrder.Side != OrderSide.Sell))
             return OrderResult.Rejected_InvalidOrder;
 
-        var priceIndex = (int)(incomingOrder.Price - _minPrice);
+        if (_orderIndex.ContainsKey(incomingOrder.Id))
+            return OrderResult.Rejected_DuplicateOrderId;
 
-        // Fast unsigned range check (0 <= priceIndex < _priceLevels)
-        if ((uint)priceIndex >= (uint)_priceLevels)
+        // Only Market bypasses limit-price checks. IOC respects the limit and simply
+        // cancels its unfilled remainder instead of resting in the book.
+        var isMarket = incomingOrder.ExecutionType == OrderExecutionType.Market;
+        var priceOffset = isMarket ? 0 : incomingOrder.Price - _minPrice;
+
+        // Single unsigned range check on the full 64-bit offset: narrowing first would let a
+        // price such as minPrice + 2^32 alias back into the book.
+        if ((ulong)priceOffset >= (ulong)_priceLevels)
             return OrderResult.Rejected_PriceOutOfRange;
+
+        var priceIndex = (int)priceOffset;
 
         var isBuy = incomingOrder.Side == OrderSide.Buy;
         var oppositeBook = isBuy ? _asks : _bids;
         var scaledPrice = incomingOrder.Price;
+        var matchedAny = false;
 
         while (incomingOrder.RemainingQuantity > 0 && (isBuy ? _askLevelCount : _bidLevelCount) > 0)
         {
@@ -97,21 +127,34 @@ public sealed class OrderBook
 
             var bestPrice = bestIndex + _minPrice;
 
-            var canMatch = isBuy
+            var canMatch = isMarket || (isBuy
                 ? bestPrice <= scaledPrice
-                : bestPrice >= scaledPrice;
+                : bestPrice >= scaledPrice);
 
             if (!canMatch) break;
 
             // Direct Unsafe array lookup bypasses bounds checks on hot path
             var headIdx = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(oppositeBook), bestIndex).Head;
             ref var makerOrder = ref _pool.Get(headIdx);
+            var makerId = makerOrder.Id;
+            var makerAccountId = makerOrder.AccountId;
+
+            // Self-Trade Prevention: cancel the resting maker instead of matching it against
+            // an order from the same account. AccountId == 0 means STP is disabled.
+            if (makerAccountId != 0 && makerAccountId == incomingOrder.AccountId)
+            {
+                _orderIndex.Remove(makerId, out _);
+                RemoveNode(oppositeBook, bestIndex, headIdx, !isBuy);
+                _pool.Return(headIdx);
+                continue;
+            }
 
             var tradeQuantity = Math.Min(incomingOrder.RemainingQuantity, makerOrder.Quantity);
 
             // Trigger Trade Execution Callback
             LastTradedPrice = bestPrice;
-            onTrade(new Trade(bestPrice, tradeQuantity, makerOrder.Id, incomingOrder.Id, timestampTicks));
+            matchedAny = true;
+            onTrade(new Trade(bestPrice, tradeQuantity, makerId, incomingOrder.Id, timestampTicks));
 
             incomingOrder.RemainingQuantity -= tradeQuantity;
             makerOrder.Quantity -= tradeQuantity;
@@ -119,16 +162,51 @@ public sealed class OrderBook
             // If Maker Order fully filled -> Remove node from list and return index to pool
             if (makerOrder.Quantity == 0)
             {
+                _orderIndex.Remove(makerId, out _);
                 RemoveNode(oppositeBook, bestIndex, headIdx, !isBuy);
                 _pool.Return(headIdx);
             }
         }
 
-        if (incomingOrder.RemainingQuantity > 0)
+        // Market and IOC orders never rest: any unfilled remainder is simply cancelled.
+        if (incomingOrder.RemainingQuantity > 0 &&
+            incomingOrder.ExecutionType == OrderExecutionType.Limit)
             if (!AddToBook(in incomingOrder, priceIndex))
-                return OrderResult.Rejected_PoolExhausted;
+                return matchedAny
+                    ? OrderResult.PartiallyFilled_PoolExhausted
+                    : OrderResult.Rejected_PoolExhausted;
 
         return OrderResult.Success;
+    }
+
+    /// <summary>
+    ///     O(1) cancellation on behalf of <paramref name="accountId" />: succeeds only when that
+    ///     account owns the resting order. A foreign order is reported exactly like a missing one,
+    ///     so callers cannot probe for other accounts' order ids.
+    /// </summary>
+    public bool CancelOrder(long orderId, long accountId)
+        => _orderIndex.TryGetValue(orderId, out var nodeIdx) &&
+           _pool.Get(nodeIdx).AccountId == accountId &&
+           CancelOrder(orderId);
+
+    /// <summary>
+    ///     O(1) cancellation of a resting order by id with no ownership check. Requests coming from
+    ///     a client must use <see cref="CancelOrder(long, long)" />.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool CancelOrder(long orderId)
+    {
+        if (!_orderIndex.Remove(orderId, out var nodeIdx))
+            return false;
+
+        ref var node = ref _pool.Get(nodeIdx);
+        var isBid = node.Side == (byte)OrderSide.Buy;
+        var book = isBid ? _bids : _asks;
+        var priceIndex = node.PriceIndex;
+
+        RemoveNode(book, priceIndex, nodeIdx, isBid);
+        _pool.Return(nodeIdx);
+        return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -145,11 +223,15 @@ public sealed class OrderBook
         // Initialize node in struct pool (all fields populated)
         ref var node = ref _pool.Get(nodeIdx);
         node.Id = order.Id;
+        node.AccountId = order.AccountId;
         node.Price = order.Price;
         node.Quantity = order.RemainingQuantity;
+        node.PriceIndex = priceIndex;
         node.Side = (byte)order.Side;
         node.Next = -1;
         node.Prev = -1;
+
+        _orderIndex.Set(order.Id, nodeIdx);
 
         if (level.Head == -1)
         {
@@ -157,12 +239,14 @@ public sealed class OrderBook
 
             if (isBuy)
             {
+                _bidBits?.Set(priceIndex);
                 _bidLevelCount++;
                 if (_bestBidIndex == -1 || priceIndex > _bestBidIndex)
                     _bestBidIndex = priceIndex; // Update highest bid
             }
             else
             {
+                _askBits?.Set(priceIndex);
                 _askLevelCount++;
                 if (_bestAskIndex == -1 || priceIndex < _bestAskIndex)
                     _bestAskIndex = priceIndex; // Update lowest ask
@@ -198,12 +282,14 @@ public sealed class OrderBook
         {
             if (isBid)
             {
+                _bidBits?.Clear(priceIndex);
                 _bidLevelCount--;
                 if (priceIndex == _bestBidIndex)
                     UpdateBestBidIndex();
             }
             else
             {
+                _askBits?.Clear(priceIndex);
                 _askLevelCount--;
                 if (priceIndex == _bestAskIndex)
                     UpdateBestAskIndex();
@@ -214,6 +300,12 @@ public sealed class OrderBook
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void UpdateBestAskIndex()
     {
+        if (_askBits is not null)
+        {
+            _bestAskIndex = _askBits.FindMin();
+            return;
+        }
+
         for (var i = _bestAskIndex + 1; i < _priceLevels; i++)
             if (Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_asks), i).Head != -1)
             {
@@ -227,6 +319,12 @@ public sealed class OrderBook
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void UpdateBestBidIndex()
     {
+        if (_bidBits is not null)
+        {
+            _bestBidIndex = _bidBits.FindMax();
+            return;
+        }
+
         for (var i = _bestBidIndex - 1; i >= 0; i--)
             if (Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(_bids), i).Head != -1)
             {
@@ -237,9 +335,113 @@ public sealed class OrderBook
         _bestBidIndex = -1;
     }
 
+    /// <summary>
+    ///     Writes every resting order in FIFO (head -> tail) order so price/time priority is
+    ///     preserved when the snapshot is restored.
+    /// </summary>
+    public void WriteSnapshot(BinaryWriter writer)
+    {
+        ArgumentNullException.ThrowIfNull(writer);
+
+        writer.Write(LastTradedPrice);
+
+        WriteSide(_bids, _bidBits, writer);
+        WriteSide(_asks, _askBits, writer);
+    }
+
+    private void WriteSide((int Head, int Tail)[] book, PriceLevelBitset? bits, BinaryWriter writer)
+    {
+        var activeCount = 0;
+
+        if (bits is not null)
+        {
+            // Touch only populated levels (~1.5K words in L1) instead of scanning millions
+            // of empty array slots on the matching thread.
+            bits.ForEachSetIndexAscending(i =>
+            {
+                var idx = book[i].Head;
+                while (idx != -1)
+                {
+                    activeCount++;
+                    idx = _pool.Get(idx).Next;
+                }
+            });
+        }
+        else
+        {
+            for (var i = 0; i < _priceLevels; i++)
+            {
+                var idx = book[i].Head;
+                while (idx != -1)
+                {
+                    activeCount++;
+                    idx = _pool.Get(idx).Next;
+                }
+            }
+        }
+
+        writer.Write(activeCount);
+
+        if (bits is not null)
+            bits.ForEachSetIndexAscending(i => WriteLevel(book, i, writer));
+        else
+            for (var i = 0; i < _priceLevels; i++)
+                WriteLevel(book, i, writer);
+    }
+
+    private void WriteLevel((int Head, int Tail)[] book, int priceIndex, BinaryWriter writer)
+    {
+        var idx = book[priceIndex].Head;
+        while (idx != -1)
+        {
+            ref var node = ref _pool.Get(idx);
+            writer.Write(node.Id);
+            writer.Write(node.AccountId);
+            writer.Write(node.Price);
+            writer.Write(node.Quantity);
+            writer.Write(node.Side);
+            idx = node.Next;
+        }
+    }
+
+    /// <summary>Restores a previously written snapshot into a cleared book.</summary>
+    public void LoadSnapshot(BinaryReader reader)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+
+        Clear();
+        LastTradedPrice = reader.ReadInt64();
+        ReadSide(reader);
+        ReadSide(reader);
+    }
+
+    private void ReadSide(BinaryReader reader)
+    {
+        var count = reader.ReadInt32();
+        for (var i = 0; i < count; i++)
+        {
+            var id = reader.ReadInt64();
+            var accountId = reader.ReadInt64();
+            var price = reader.ReadInt64();
+            var quantity = reader.ReadInt64();
+            var side = (OrderSide)reader.ReadByte();
+            var priceOffset = price - _minPrice;
+
+            // A partial restore would silently drop resting orders, so any bad entry fails the load.
+            if ((ulong)priceOffset >= (ulong)_priceLevels || quantity <= 0 ||
+                side is not (OrderSide.Buy or OrderSide.Sell) || _orderIndex.ContainsKey(id) ||
+                !AddToBook(new Order(id, side, price, quantity, accountId), (int)priceOffset))
+                throw new InvalidDataException(
+                    $"Snapshot order {id} cannot be restored (price {price}, quantity {quantity}).");
+        }
+    }
+
     public void Clear()
     {
         _pool.Reset();
+        _orderIndex.Clear();
+        _bidBits?.Reset();
+        _askBits?.Reset();
         Array.Fill(_bids, (-1, -1));
         Array.Fill(_asks, (-1, -1));
         _bidLevelCount = 0;
@@ -249,26 +451,20 @@ public sealed class OrderBook
         LastTradedPrice = -1;
     }
 
-    /// <summary>
-    ///     Returns active price level depths for Bids and Asks.
-    /// </summary>
+    /// <summary>Returns active price level depths for Bids and Asks.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public (int BidCount, int AskCount) GetDepths()
     {
         return (_bidLevelCount, _askLevelCount);
     }
 
-    /// <summary>
-    ///     Returns the best Bid price currently in the order book (-1 if empty).
-    /// </summary>
+    /// <summary>Returns the best Bid price currently in the order book (-1 if empty).</summary>
     public long GetBestBidPrice()
     {
         return _bestBidIndex == -1 ? -1 : _bestBidIndex + _minPrice;
     }
 
-    /// <summary>
-    ///     Returns the best Ask price currently in the order book (-1 if empty).
-    /// </summary>
+    /// <summary>Returns the best Ask price currently in the order book (-1 if empty).</summary>
     public long GetBestAskPrice()
     {
         return _bestAskIndex == -1 ? -1 : _bestAskIndex + _minPrice;

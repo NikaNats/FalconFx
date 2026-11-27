@@ -38,9 +38,11 @@ public readonly struct PreTradeRiskChecker
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public RiskCheckResult ValidateOrder(in Order order, long currentMarketPrice)
     {
-        // 1. Structural & Domain Validation
+        var isMarket = order.ExecutionType == OrderExecutionType.Market;
+
+        // 1. Structural & Domain Validation (Market orders legitimately carry Price = 0)
         if (order.OriginalQuantity <= 0 ||
-            order.Price <= 0 ||
+            (!isMarket && order.Price <= 0) ||
             (order.Side != OrderSide.Buy && order.Side != OrderSide.Sell))
             return RiskCheckResult.Rejected_InvalidOrderParameters;
 
@@ -48,17 +50,25 @@ public readonly struct PreTradeRiskChecker
         if (order.OriginalQuantity > _maxOrderQuantity)
             return RiskCheckResult.Rejected_MaxOrderQuantityExceeded;
 
-        // 3. Overflow-free Notional Value Check using Int128
-        Int128 notional = (Int128)order.Price * order.OriginalQuantity;
-        if (notional > _maxNotionalValue)
-            return RiskCheckResult.Rejected_MaxNotionalValueExceeded;
+        // 3. Overflow-free Notional Value Check using Int128. Market orders have no limit
+        //    price, so the current market price is used as the risk reference.
+        var referencePrice = isMarket ? currentMarketPrice : order.Price;
+        if (referencePrice > 0)
+        {
+            Int128 notional = (Int128)referencePrice * order.OriginalQuantity;
+            if (notional > _maxNotionalValue)
+                return RiskCheckResult.Rejected_MaxNotionalValueExceeded;
+        }
 
-        // 4. Overflow-free Fat-Finger Price Check
-        Int128 diff = (Int128)order.Price - currentMarketPrice;
-        if (diff < 0) diff = -diff;
+        // 4. Overflow-free Fat-Finger Price Check (applies to Limit & IOC only)
+        if (!isMarket)
+        {
+            Int128 diff = (Int128)order.Price - currentMarketPrice;
+            if (diff < 0) diff = -diff;
 
-        if (diff > _maxPriceDeviation)
-            return RiskCheckResult.Rejected_FatFingerPriceDeviation;
+            if (diff > _maxPriceDeviation)
+                return RiskCheckResult.Rejected_FatFingerPriceDeviation;
+        }
 
         return RiskCheckResult.Passed;
     }

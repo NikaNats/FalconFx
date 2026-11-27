@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Runtime.CompilerServices;
 using Confluent.Kafka;
@@ -16,10 +17,12 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
 {
     private const string ServiceName = "MarketMaker";
     private const string TopicName = "orders";
-    private const int BatchCount = 100;
+    private const int DefaultBatchSize = 100;
+    private const int DefaultBatchIntervalMs = 10;
     private const int StatsReportInterval = 50_000;
 
     private static readonly Meter MarketMakerMeter = new("FalconFX.MarketMaker");
+    private static readonly ActivitySource ActivitySource = new("FalconFX.MarketMaker");
 
     private static readonly Counter<long> OrdersProducedCounter =
         MarketMakerMeter.CreateCounter<long>("marketmaker.orders.produced", "orders",
@@ -67,47 +70,97 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
 
         _logger.LogProducerStarted();
 
-        // Seed with a time-based, monotonically increasing range so order IDs stay unique
-        // across restarts and never collide with rows already persisted in PostgreSQL.
-        var orderId = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L;
+        // Snowflake IDs are unique across nodes and monotonic across restarts/NTP drift,
+        // so they never collide with orders already persisted in PostgreSQL.
+        var nodeId = _config.GetValue<int?>("MarketMaker:NodeId") ?? 0;
+        var idGenerator = new SnowflakeIdGenerator(nodeId);
+
+        // Deterministic symbol key: all EURUSD orders share one partition, preserving
+        // strict price/time (FIFO) priority even with a multi-partition orders topic.
+        const string defaultSymbol = "EURUSD";
+        var symbolPartitionKey = KafkaPartitioning.GetSymbolKey(defaultSymbol);
+        long ordersSent = 0;
         var rng = new XorShift64((ulong)DateTime.UtcNow.Ticks);
         var request = new SubmitOrderRequest();
         var message = new Message<long, SubmitOrderRequest>();
+        // Offered load is about BatchSize / BatchIntervalMs orders per millisecond (10,000/s by
+        // default). An interval of 0 removes the pacing and produces as fast as Kafka accepts.
+        var batchSize = _config.GetValue<int?>("MarketMaker:BatchSize") ?? DefaultBatchSize;
+        var batchIntervalMs = _config.GetValue<int?>("MarketMaker:BatchIntervalMs") ?? DefaultBatchIntervalMs;
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(batchSize);
+        ArgumentOutOfRangeException.ThrowIfNegative(batchIntervalMs);
+        using var batchTimer = batchIntervalMs > 0
+            ? new PeriodicTimer(TimeSpan.FromMilliseconds(batchIntervalMs))
+            : null;
 
         try
         {
             while (!stoppingToken.IsCancellationRequested)
             {
-                for (var i = 0; i < BatchCount; i++)
+                var sentBefore = ordersSent;
+                for (var i = 0; i < batchSize; i++)
                 {
-                    orderId++;
+                    // Zero overhead when nobody is listening: 1% sampling in production.
+                    using var activity = ActivitySource.HasListeners()
+                        ? ActivitySource.StartActivity("MarketMaker.ProduceOrder", ActivityKind.Producer)
+                        : null;
+
+                    var orderId = idGenerator.NextId();
 
                     request.Id = orderId;
                     request.Side = rng.Next(1, 3); // 1 = Buy, 2 = Sell
                     request.Price = rng.Next(99, 102); // Tight spread
                     request.Quantity = 10;
+                    request.Symbol = defaultSymbol;
+                    request.AccountId = 0;
 
-                    message.Key = orderId;
+                    message.Key = symbolPartitionKey;
                     message.Value = request;
+                    // Headers allocate, so only sampled orders carry a trace context.
+                    if (activity is { Recorded: true })
+                    {
+                        message.Headers = new Headers();
+                        KafkaTracing.Inject(activity, message.Headers);
+                    }
+                    else
+                    {
+                        message.Headers = null;
+                    }
 
-                    try
-                    {
-                        producer.Produce(TopicName, message, _deliveryHandler);
-                    }
-                    catch (ProduceException<long, SubmitOrderRequest> ex)
-                    {
-                        _logger.LogProduceError(ex.Error.Reason);
-                        await Task.Delay(100, stoppingToken).ConfigureAwait(false);
-                    }
+                    // Never block shutdown forever when Kafka is unavailable and the buffer is full.
+                    while (!stoppingToken.IsCancellationRequested)
+                        try
+                        {
+                            producer.Produce(TopicName, message, _deliveryHandler);
+                            ordersSent++;
+                            break;
+                        }
+                        catch (ProduceException<long, SubmitOrderRequest> ex)
+                            when (ex.Error.Code == ErrorCode.Local_QueueFull)
+                        {
+                            // Back-pressure, not an error: service the delivery queue and retry
+                            // the SAME order instead of silently skipping it.
+                            producer.Poll(TimeSpan.FromMilliseconds(10));
+                        }
+                        catch (ProduceException<long, SubmitOrderRequest> ex)
+                        {
+                            _logger.LogProduceError(ex.Error.Reason);
+                            break;
+                        }
                 }
 
                 producer.Poll(TimeSpan.Zero);
-                OrdersProducedCounter.Add(BatchCount);
+                OrdersProducedCounter.Add(ordersSent - sentBefore);
 
-                await Task.Delay(1, stoppingToken).ConfigureAwait(false);
+                if (ordersSent / StatsReportInterval != sentBefore / StatsReportInterval)
+                    _logger.LogOrdersSent(ordersSent);
 
-                if (orderId % StatsReportInterval == 0)
-                    _logger.LogOrdersSent(orderId);
+                // PeriodicTimer paces batches accurately; Task.Delay(1) snaps to ~15.6ms on
+                // Windows and would throttle the synthetic feed.
+                if (batchTimer is not null)
+                    await batchTimer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false);
+                else
+                    await Task.Yield();
             }
         }
         catch (OperationCanceledException)
@@ -160,20 +213,7 @@ public sealed class Worker(ILogger<Worker> logger, IConfiguration config) : Back
             SocketTimeoutMs = 5000
         };
 
-        // Optional security configuration
-        var securityProtocol = config["Kafka:SecurityProtocol"];
-        if (Enum.TryParse<SecurityProtocol>(securityProtocol, true, out var protocol))
-        {
-            producerConfig.SecurityProtocol = protocol;
-            producerConfig.SaslMechanism =
-                Enum.TryParse<SaslMechanism>(config["Kafka:SaslMechanism"], true, out var sasl)
-                    ? sasl
-                    : SaslMechanism.ScramSha512;
-            producerConfig.SaslUsername = config["Kafka:SaslUsername"];
-            producerConfig.SaslPassword = config["Kafka:SaslPassword"];
-        }
-
-        return producerConfig;
+        return producerConfig.ApplyKafkaSecurity(config);
     }
 }
 
