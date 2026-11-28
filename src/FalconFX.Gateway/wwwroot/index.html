@@ -130,7 +130,7 @@
     </div>
 
     <div class="market-row">
-        <div class="symbol">EUR/USD</div>
+        <div class="symbol">---</div>
         <div id="priceDisplay">---.--</div>
     </div>
 
@@ -142,15 +142,23 @@
 
 <script>
     // 1. Config
-// The backend sends 100, 101. We want 1.1000, 1.1001
-    const BASE_PRICE = 1.1000;
-    const SCALING = 100; // raw price 100 = base price
+    // The engine streams integer ticks. Each instrument has its own scale.
+    const INSTRUMENTS = {
+        "EURUSD": { toPrice: raw => 1.1 + (raw - 100) * 0.0001, decimals: 4 }, // 100 = 1.1000
+        "USDJPY": { toPrice: raw => raw / 100, decimals: 2 },
+        "BTCUSD": { toPrice: raw => raw, decimals: 2 }
+    };
+    const UNKNOWN_INSTRUMENT = { toPrice: raw => raw, decimals: 0 };
 
 // 2. Connection
 // 🔥 BEST PRACTICE: Relative URL. 
 // This works because index.html is served BY the Gateway.
+    // Anonymous dev mode works unchanged; a token is used only when one is supplied. It is
+    // never read from the page URL, which would leave it in history and server logs.
+    const token = localStorage.getItem("falconfx_token");
+
     const connection = new signalR.HubConnectionBuilder()
-        .withUrl("/markethub")
+        .withUrl("/markethub", token ? { accessTokenFactory: () => token } : {})
         .withAutomaticReconnect()
         .build();
 
@@ -161,7 +169,9 @@
     const indicator = document.getElementById("indicator");
     const pingEl = document.getElementById("ping");
 
-    let lastPrice = 0;
+    // The first tick for a symbol has no previous value, so it must render neutral
+    // instead of being falsely colored green against an unrelated symbol's price.
+    const lastPrices = new Map();
     let lastTime = Date.now();
 
     connection.on("ReceiveMarketUpdate",
@@ -174,18 +184,20 @@
             // The backend is the source of truth for which symbol is streaming
             symbolEl.innerText = symbol;
 
-            // Visual Scaling Logic
-            // If rawPrice is 100, deviation is 0. If 101, deviation is 1.
-            // 1 pip = 0.0001
-            const deviation = rawPrice - SCALING;
-            const realPrice = BASE_PRICE + (deviation * 0.0001);
+            const instrument = Object.hasOwn(INSTRUMENTS, symbol)
+                ? INSTRUMENTS[symbol]
+                : UNKNOWN_INSTRUMENT;
+            const formattedPrice = instrument.toPrice(rawPrice).toFixed(instrument.decimals);
 
-            const formattedPrice = realPrice.toFixed(4);
-
-            if (rawPrice > lastPrice) {
+            const previousPrice = lastPrices.get(symbol);
+            if (previousPrice === undefined) {
+                // First tick for this symbol: no direction yet.
+                priceEl.className = "";
+                priceEl.innerText = formattedPrice;
+            } else if (rawPrice > previousPrice) {
                 priceEl.className = "up";
                 priceEl.innerText = `▲ ${formattedPrice}`;
-            } else if (rawPrice < lastPrice) {
+            } else if (rawPrice < previousPrice) {
                 priceEl.className = "down";
                 priceEl.innerText = `▼ ${formattedPrice}`;
             } else {
@@ -193,7 +205,7 @@
                 priceEl.innerText = formattedPrice;
             }
 
-            lastPrice = rawPrice;
+            lastPrices.set(symbol, rawPrice);
         });
 
     connection.onreconnecting(() => {
@@ -203,13 +215,22 @@
     });
 
     connection.onreconnected(() => {
+        priceEl.style.color = "";
         statusEl.innerText = "LIVE STREAM";
         indicator.className = "live-indicator active";
+    });
+
+    // Automatic reconnect gives up after a few attempts; keep trying afterwards.
+    connection.onclose(() => {
+        statusEl.innerText = "Disconnected";
+        indicator.className = "live-indicator";
+        setTimeout(start, 5000);
     });
 
     async function start() {
         try {
             await connection.start();
+            priceEl.style.color = "";
             statusEl.innerText = "LIVE STREAM";
             indicator.className = "live-indicator active";
         } catch (err) {

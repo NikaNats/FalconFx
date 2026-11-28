@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Net.Sockets;
@@ -13,7 +14,10 @@ using StackExchange.Redis;
 
 namespace FalconFX.TradeProcessor;
 
-public readonly record struct TradeWorkItem(TradeRecord? Record, TopicPartitionOffset Offset)
+public readonly record struct TradeWorkItem(
+    TradeBatchRow? Record,
+    TopicPartitionOffset Offset,
+    ActivityContext TraceContext = default)
 {
     public static TradeWorkItem Skip(TopicPartitionOffset offset) => new(null, offset);
 }
@@ -22,8 +26,11 @@ public sealed class Worker : BackgroundService
 {
     private const int BatchSize = 10_000;
     private const string Topic = "trades";
+    private const int OffsetDrainIntervalMessages = 1_000;
+    private static readonly TimeSpan OffsetDrainIntervalTime = TimeSpan.FromMilliseconds(100);
 
     private static readonly Meter Meter = new("FalconFX.TradeProcessor");
+    private static readonly ActivitySource ActivitySource = new("FalconFX.TradeProcessor");
 
     private static readonly Counter<long> TradesPersisted = Meter.CreateCounter<long>(
         "tradeprocessor.trades.persisted", "trades", "Total trades persisted to PostgreSQL");
@@ -34,12 +41,15 @@ public sealed class Worker : BackgroundService
     private readonly IConfiguration _config;
     private readonly IConsumer<Ignore, byte[]> _consumer;
 
+    // O(partitions) watermark instead of an unbounded per-message queue.
+    private readonly ConcurrentDictionary<TopicPartition, long> _committedOffsets = new();
     private readonly ILogger<Worker> _logger;
-    private readonly Channel<TopicPartitionOffset> _offsetStoreChannel;
     private readonly IConnectionMultiplexer _redis;
-    private readonly Channel<TradeExecuted> _redisChannel;
-    private readonly IServiceProvider _serviceProvider;
+    private readonly Channel<(string Symbol, long Price)> _redisChannel;
 
+    // Newest price per symbol of the batch being published (owned by the DB writer loop).
+    private readonly Dictionary<string, long> _latestPrices = new(StringComparer.Ordinal);
+    private readonly IServiceProvider _serviceProvider;
     private readonly Channel<TradeWorkItem> _tradeChannel;
 
     public Worker(
@@ -62,15 +72,11 @@ public sealed class Worker : BackgroundService
             SingleWriter = true
         });
 
-        _redisChannel = Channel.CreateBounded<TradeExecuted>(new BoundedChannelOptions(10_000)
+        // The ticker is a latest-price view of already committed trades: if Redis stalls, the
+        // oldest updates are discarded instead of slowing down persistence.
+        _redisChannel = Channel.CreateBounded<(string Symbol, long Price)>(new BoundedChannelOptions(1_024)
         {
             FullMode = BoundedChannelFullMode.DropOldest,
-            SingleReader = true,
-            SingleWriter = true
-        });
-
-        _offsetStoreChannel = Channel.CreateUnbounded<TopicPartitionOffset>(new UnboundedChannelOptions
-        {
             SingleReader = true,
             SingleWriter = true
         });
@@ -88,31 +94,54 @@ public sealed class Worker : BackgroundService
         _consumer.Subscribe(Topic);
         _logger.LogKafkaConsumerSubscribed(Topic);
 
-        // Linked CTS ensures if ANY loop faults, the sibling loops cancel immediately
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-        var loopToken = linkedCts.Token;
+        using var faultCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var consumeToken = faultCts.Token;
 
-        var consumeTask = Task.Factory.StartNew(
-            () => ConsumeKafkaLoopAsync(loopToken),
-            loopToken, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap();
+        var consumeTask = Task.Run(() => ConsumeKafkaLoopAsync(consumeToken), CancellationToken.None);
+        var dbTask = Task.Run(() => DbBatchWriterLoopAsync(stoppingToken, faultCts), CancellationToken.None);
+        var redisTask = Task.Run(() => RedisPublisherLoopAsync(), CancellationToken.None);
 
-        var dbTask = Task.Factory.StartNew(
-            () => DbBatchWriterLoopAsync(loopToken),
-            loopToken, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap();
+        // Wait for either a fault in any worker OR host shutdown.
+        var first = await Task.WhenAny(consumeTask, dbTask, redisTask).ConfigureAwait(false);
 
-        var redisTask = Task.Factory.StartNew(
-            () => RedisPublisherLoopAsync(loopToken),
-            loopToken, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap();
+        // Stop the consumer and signal the sibling loops to wind down.
+        await faultCts.CancelAsync().ConfigureAwait(false);
 
-        var tasks = new[] { consumeTask, dbTask, redisTask };
-        var firstCompleted = await Task.WhenAny(tasks).ConfigureAwait(false);
+        // 1. Wait for the Kafka consumer to stop reading, then complete the input channel.
+        //    A faulted loop must not skip the flush/commit/close below, so nothing throws yet.
+        await consumeTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        _tradeChannel.Writer.TryComplete();
 
-        // Cancel siblings if one exited unexpectedly (or on normal shutdown)
-        await linkedCts.CancelAsync().ConfigureAwait(false);
-        await Task.WhenAll(tasks).ConfigureAwait(false);
+        // 2. Let the DB writer flush every in-flight batch BEFORE committing offsets, and the
+        //    Redis pump publish what was committed.
+        await dbTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        _redisChannel.Writer.TryComplete();
+        await redisTask.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
 
-        if (firstCompleted.IsFaulted)
-            await firstCompleted.ConfigureAwait(false);
+        // 3. NOW it is safe to store final offsets, commit and close the consumer.
+        DrainAndStoreOffsets();
+        try
+        {
+            _consumer.Commit();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogKafkaCommitError($"Final commit failed: {ex.Message}");
+        }
+
+        try
+        {
+            _consumer.Close();
+        }
+        catch
+        {
+            // Best-effort close
+        }
+
+        // 4. Surface the fault that stopped the pipeline so the host restarts the service.
+        if (first.IsFaulted)
+            await first.ConfigureAwait(false);
+        await Task.WhenAll(consumeTask, dbTask, redisTask).ConfigureAwait(false);
     }
 
     private async Task EnsureSchemaAsync(CancellationToken stoppingToken)
@@ -131,12 +160,31 @@ public sealed class Worker : BackgroundService
                                                  "Timestamp" bigint NOT NULL,
                                                  "InsertedAt" timestamp with time zone NOT NULL
                                              );
-                                             -- Upgrade path for volumes created before TradeId existed: add the
-                                             -- column, backfill deterministic ids from the identity column, then
-                                             -- enforce NOT NULL before the unique index is created.
-                                             ALTER TABLE "Trades" ADD COLUMN IF NOT EXISTS "TradeId" bigint;
-                                             UPDATE "Trades" SET "TradeId" = "Id" WHERE "TradeId" IS NULL;
-                                             ALTER TABLE "Trades" ALTER COLUMN "TradeId" SET NOT NULL;
+                                             -- Legacy volume upgrade MUST run before the unique
+                                             -- index, otherwise old volumes without TradeId fail.
+                                             DO $upgrade$
+                                             BEGIN
+                                                 IF NOT EXISTS (
+                                                     SELECT 1 FROM information_schema.columns
+                                                     WHERE table_schema = current_schema()
+                                                       AND table_name = 'Trades'
+                                                       AND column_name = 'TradeId'
+                                                 ) THEN
+                                                     ALTER TABLE "Trades" ADD COLUMN "TradeId" bigint;
+                                                 END IF;
+
+                                                 IF EXISTS (
+                                                     SELECT 1 FROM information_schema.columns
+                                                     WHERE table_schema = current_schema()
+                                                       AND table_name = 'Trades'
+                                                       AND column_name = 'TradeId'
+                                                       AND is_nullable = 'YES'
+                                                 ) THEN
+                                                     UPDATE "Trades" SET "TradeId" = "Id" WHERE "TradeId" IS NULL;
+                                                     ALTER TABLE "Trades" ALTER COLUMN "TradeId" SET NOT NULL;
+                                                 END IF;
+                                             END $upgrade$;
+
                                              CREATE UNIQUE INDEX IF NOT EXISTS "IX_Trades_TradeId" ON "Trades" ("TradeId");
                                              CREATE INDEX IF NOT EXISTS "IX_Trades_Symbol_Timestamp" ON "Trades" ("Symbol", "Timestamp");
                                              CREATE INDEX IF NOT EXISTS "IX_Trades_Timestamp" ON "Trades" ("Timestamp");
@@ -145,48 +193,40 @@ public sealed class Worker : BackgroundService
 
     private async Task ConsumeKafkaLoopAsync(CancellationToken token)
     {
+        var sinceLastDrain = 0;
+        var drainClock = Stopwatch.StartNew();
+
+        void DrainIfDue(bool force)
+        {
+            if (!force && ++sinceLastDrain < OffsetDrainIntervalMessages &&
+                drainClock.Elapsed < OffsetDrainIntervalTime)
+                return;
+
+            DrainAndStoreOffsets();
+            sinceLastDrain = 0;
+            drainClock.Restart();
+        }
+
         try
         {
             while (!token.IsCancellationRequested)
             {
-                DrainAndStoreOffsets();
+                DrainIfDue(force: true);
 
                 try
                 {
                     var result = _consumer.Consume(TimeSpan.FromMilliseconds(10));
-                    if (result?.Message?.Value is null) continue;
 
                     while (result?.Message?.Value is not null && !token.IsCancellationRequested)
                     {
-                        TradeExecuted trade;
-                        try
-                        {
-                            trade = TradeExecuted.Parser.ParseFrom(result.Message.Value);
-                        }
-                        catch (Google.Protobuf.InvalidProtocolBufferException ex)
-                        {
-                            _logger.LogKafkaConsumeWarning($"Discarding unparsable trade: {ex.Message}");
-
-                            // Route the skip through the batch channel so its offset is released
-                            // only after every earlier trade has been committed. Storing it here
-                            // would let a crash commit past still-queued valid trades.
-                            var skipItem = TradeWorkItem.Skip(result.TopicPartitionOffset);
-                            if (!_tradeChannel.Writer.TryWrite(skipItem))
-                                await _tradeChannel.Writer.WriteAsync(skipItem, token).ConfigureAwait(false);
-
-                            result = _consumer.Consume(TimeSpan.Zero);
-                            continue;
-                        }
-
-                        var record = TradeRecord.FromProto(trade);
-                        var workItem = new TradeWorkItem(record, result.TopicPartitionOffset);
-
+                        // Redis publication happens only after the PostgreSQL commit (see
+                        // PersistBatchWithRetryAsync) so clients never see phantom tickers.
+                        var workItem = ToWorkItem(result);
                         if (!_tradeChannel.Writer.TryWrite(workItem))
                             await _tradeChannel.Writer.WriteAsync(workItem, token).ConfigureAwait(false);
 
-                        _redisChannel.Writer.TryWrite(trade);
-
                         result = _consumer.Consume(TimeSpan.Zero);
+                        DrainIfDue(force: false);
                     }
                 }
                 catch (ConsumeException ex)
@@ -201,40 +241,35 @@ public sealed class Worker : BackgroundService
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
         }
-        finally
+    }
+
+    private TradeWorkItem ToWorkItem(ConsumeResult<Ignore, byte[]> result)
+    {
+        try
         {
-            // Completing the channels lets the DB writer flush everything already
-            // accepted before the final offset commit happens.
-            _tradeChannel.Writer.TryComplete();
-            _redisChannel.Writer.TryComplete();
+            var trade = TradeExecuted.Parser.ParseFrom(result.Message.Value);
+            return new TradeWorkItem(
+                TradeBatchRow.FromProto(trade),
+                result.TopicPartitionOffset,
+                KafkaTracing.Extract(result.Message.Headers));
+        }
+        catch (Google.Protobuf.InvalidProtocolBufferException ex)
+        {
+            _logger.LogKafkaConsumeWarning($"Discarding unparsable trade: {ex.Message}");
 
-            DrainAndStoreOffsets();
-            try
-            {
-                _consumer.Commit();
-            }
-            catch
-            {
-                // Best-effort final commit
-            }
-
-            try
-            {
-                _consumer.Close();
-            }
-            catch
-            {
-            }
+            // The skip travels through the batch channel so its offset is released only after
+            // every earlier trade has been committed.
+            return TradeWorkItem.Skip(result.TopicPartitionOffset);
         }
     }
 
     private void DrainAndStoreOffsets()
     {
-        while (_offsetStoreChannel.Reader.TryRead(out var tpo))
+        foreach (var (partition, offset) in _committedOffsets)
             try
             {
                 // StoreOffset expects the next offset to read (offset + 1)
-                _consumer.StoreOffset(new TopicPartitionOffset(tpo.TopicPartition, tpo.Offset + 1));
+                _consumer.StoreOffset(new TopicPartitionOffset(partition, offset + 1));
             }
             catch (Exception ex)
             {
@@ -242,7 +277,9 @@ public sealed class Worker : BackgroundService
             }
     }
 
-    private async Task DbBatchWriterLoopAsync(CancellationToken token)
+    private async Task DbBatchWriterLoopAsync(
+        CancellationToken stoppingToken,
+        CancellationTokenSource faultCts)
     {
         var batch = new List<TradeWorkItem>(BatchSize);
         var partitionOffsets = new Dictionary<TopicPartition, Offset>();
@@ -250,7 +287,7 @@ public sealed class Worker : BackgroundService
 
         try
         {
-            // Drain until the channel is completed so in-flight items are flushed on graceful shutdown
+            // Drain until the channel is completed so in-flight items are flushed on graceful shutdown.
             while (await _tradeChannel.Reader.WaitToReadAsync(CancellationToken.None).ConfigureAwait(false))
             {
                 while (batch.Count < BatchSize && _tradeChannel.Reader.TryRead(out var item))
@@ -270,27 +307,30 @@ public sealed class Worker : BackgroundService
                 {
                     // Poison-pill-only batch: nothing to persist, release offsets in order.
                     foreach (var item in batch)
-                        _offsetStoreChannel.Writer.TryWrite(item.Offset);
-
+                        MarkOffsetCommitted(item.Offset);
                     batch.Clear();
                     continue;
                 }
 
-                // Bound the flush so teardown cannot hang forever if the database is gone
-                using var flushTimeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-                var batchToken = token.IsCancellationRequested ? flushTimeoutCts.Token : token;
+                // If the host stops before or during a batch, grant the database a clean
+                // 10-second grace period instead of aborting the COPY immediately.
+                using var flushCts = new CancellationTokenSource();
+                using var reg = stoppingToken.Register(
+                    static state => ((CancellationTokenSource)state!).CancelAfter(TimeSpan.FromSeconds(10)),
+                    flushCts);
+
+                if (stoppingToken.IsCancellationRequested)
+                    flushCts.CancelAfter(TimeSpan.FromSeconds(10));
 
                 try
                 {
-                    await PersistBatchWithRetryAsync(dataSource, batch, partitionOffsets, batchToken)
+                    await PersistBatchWithRetryAsync(dataSource, batch, partitionOffsets, flushCts.Token)
                         .ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
-                    // Offsets stay uncommitted, so Kafka replays this batch after restart
-                    // and the TradeId unique index makes the replay idempotent.
                     _logger.LogWarning(
-                        "Shutdown interrupted a {Count:N0} trade batch; offsets will be replayed on restart.",
+                        "Shutdown 10s flush grace elapsed for {Count:N0} trades; Kafka will replay uncommitted offsets.",
                         batch.Count);
                     batch.Clear();
                     partitionOffsets.Clear();
@@ -301,10 +341,23 @@ public sealed class Worker : BackgroundService
                 partitionOffsets.Clear();
             }
         }
-        finally
+        catch (Exception)
         {
-            _offsetStoreChannel.Writer.TryComplete();
+            await faultCts.CancelAsync().ConfigureAwait(false);
+            throw;
         }
+    }
+
+    /// <summary>Test seam: feed a work item through the real batch pipeline without reflection.</summary>
+    internal ValueTask EnqueueWorkItemForTest(TradeWorkItem item)
+        => _tradeChannel.Writer.WriteAsync(item);
+
+    private void MarkOffsetCommitted(TopicPartitionOffset offset)
+    {
+        _committedOffsets.AddOrUpdate(
+            offset.TopicPartition,
+            offset.Offset.Value,
+            (_, existing) => Math.Max(existing, offset.Offset.Value));
     }
 
     private async Task PersistBatchWithRetryAsync(
@@ -316,16 +369,32 @@ public sealed class Worker : BackgroundService
         var retryDelay = TimeSpan.FromSeconds(1);
         const int maxRetries = 5;
 
-        for (var attempt = 1; attempt <= maxRetries; attempt++)
+        for (var attempt = 1;; attempt++)
             try
             {
+                // Link sampled producer traces into the batch span (bounded to avoid hot-path
+                // allocation/CPU spikes). No listeners => StartActivity returns null.
+                List<ActivityLink>? links = null;
+                foreach (var item in batch)
+                    if (item.TraceContext != default)
+                    {
+                        links ??= new List<ActivityLink>(16);
+                        if (links.Count < 16)
+                            links.Add(new ActivityLink(item.TraceContext));
+                    }
+
+                using var batchActivity = links is not null
+                    ? ActivitySource.StartActivity(
+                        "TradeProcessor.PersistBatch", ActivityKind.Consumer, default(ActivityContext), links: links)
+                    : null;
+
                 var sw = Stopwatch.StartNew();
 
                 await using var conn = await dataSource.OpenConnectionAsync(ct).ConfigureAwait(false);
                 await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
                 var recordCount = 0;
 
-                // Staging table enables idempotent deduplication while preserving binary COPY speed
+                // Staging table enables idempotent deduplication while preserving binary COPY speed.
                 await using (var createTemp = new NpgsqlCommand("""
                                                                CREATE TEMP TABLE IF NOT EXISTS "_TradesStaging" (
                                                                    "TradeId" bigint NOT NULL,
@@ -334,8 +403,7 @@ public sealed class Worker : BackgroundService
                                                                    "Price" bigint NOT NULL,
                                                                    "Quantity" bigint NOT NULL,
                                                                    "Symbol" text NOT NULL,
-                                                                   "Timestamp" bigint NOT NULL,
-                                                                   "InsertedAt" timestamp with time zone NOT NULL
+                                                                   "Timestamp" bigint NOT NULL
                                                                ) ON COMMIT DELETE ROWS;
                                                                """, conn, tx))
                 {
@@ -343,14 +411,13 @@ public sealed class Worker : BackgroundService
                 }
 
                 await using (var writer = await conn.BeginBinaryImportAsync("""
-                                                                            COPY "_TradesStaging" ("TradeId", "MakerOrderId", "TakerOrderId", "Price", "Quantity", "Symbol", "Timestamp", "InsertedAt")
+                                                                            COPY "_TradesStaging" ("TradeId", "MakerOrderId", "TakerOrderId", "Price", "Quantity", "Symbol", "Timestamp")
                                                                             FROM STDIN (FORMAT BINARY)
                                                                             """, ct).ConfigureAwait(false))
                 {
                     foreach (var item in batch)
                     {
-                        var r = item.Record;
-                        if (r is null)
+                        if (item.Record is not { } r)
                         {
                             // Poison-pill marker: share this transaction's commit boundary so
                             // its offset is released together with the records before it.
@@ -359,19 +426,16 @@ public sealed class Worker : BackgroundService
                         }
 
                         recordCount++;
-                        var utcInsertedAt = r.InsertedAt.Kind == DateTimeKind.Utc
-                            ? r.InsertedAt
-                            : DateTime.SpecifyKind(r.InsertedAt, DateTimeKind.Utc);
-
-                        await writer.StartRowAsync(ct).ConfigureAwait(false);
-                        await writer.WriteAsync(r.TradeId, NpgsqlDbType.Bigint, ct).ConfigureAwait(false);
-                        await writer.WriteAsync(r.MakerOrderId, NpgsqlDbType.Bigint, ct).ConfigureAwait(false);
-                        await writer.WriteAsync(r.TakerOrderId, NpgsqlDbType.Bigint, ct).ConfigureAwait(false);
-                        await writer.WriteAsync(r.Price, NpgsqlDbType.Bigint, ct).ConfigureAwait(false);
-                        await writer.WriteAsync(r.Quantity, NpgsqlDbType.Bigint, ct).ConfigureAwait(false);
-                        await writer.WriteAsync(r.Symbol, NpgsqlDbType.Text, ct).ConfigureAwait(false);
-                        await writer.WriteAsync(r.Timestamp, NpgsqlDbType.Bigint, ct).ConfigureAwait(false);
-                        await writer.WriteAsync(utcInsertedAt, NpgsqlDbType.TimestampTz, ct).ConfigureAwait(false);
+                        // Synchronous writes target Npgsql's internal binary buffer; only the
+                        // final flush is async. This removes ~80k state machines per batch.
+                        writer.StartRow();
+                        writer.Write(r.TradeId, NpgsqlDbType.Bigint);
+                        writer.Write(r.MakerOrderId, NpgsqlDbType.Bigint);
+                        writer.Write(r.TakerOrderId, NpgsqlDbType.Bigint);
+                        writer.Write(r.Price, NpgsqlDbType.Bigint);
+                        writer.Write(r.Quantity, NpgsqlDbType.Bigint);
+                        writer.Write(r.Symbol, NpgsqlDbType.Text);
+                        writer.Write(r.Timestamp, NpgsqlDbType.Bigint);
 
                         partitionOffsets[item.Offset.TopicPartition] = item.Offset.Offset;
                     }
@@ -379,9 +443,11 @@ public sealed class Worker : BackgroundService
                     await writer.CompleteAsync(ct).ConfigureAwait(false);
                 }
 
+                // clock_timestamp() stamps the commit-side wall-clock on the database server,
+                // making InsertedAt - Timestamp a true end-to-disk latency metric.
                 await using (var mergeCmd = new NpgsqlCommand("""
                                                               INSERT INTO "Trades" ("TradeId", "MakerOrderId", "TakerOrderId", "Price", "Quantity", "Symbol", "Timestamp", "InsertedAt")
-                                                              SELECT "TradeId", "MakerOrderId", "TakerOrderId", "Price", "Quantity", "Symbol", "Timestamp", "InsertedAt"
+                                                              SELECT "TradeId", "MakerOrderId", "TakerOrderId", "Price", "Quantity", "Symbol", "Timestamp", clock_timestamp()
                                                               FROM "_TradesStaging"
                                                               ON CONFLICT ("TradeId") DO NOTHING;
                                                               """, conn, tx))
@@ -392,17 +458,34 @@ public sealed class Worker : BackgroundService
                 await tx.CommitAsync(ct).ConfigureAwait(false);
                 sw.Stop();
 
+                // Publish to Redis ONLY after PostgreSQL durably committed the batch.
+                _latestPrices.Clear();
+                foreach (var item in batch)
+                    if (item.Record is { } committed)
+                        _latestPrices[committed.Symbol] = committed.Price;
+
+                foreach (var (symbol, price) in _latestPrices)
+                    _redisChannel.Writer.TryWrite((symbol, price));
+
                 // Offsets are only released after the transaction committed: a crash before
                 // this point replays the batch, and ON CONFLICT makes that replay harmless.
                 foreach (var (tp, offset) in partitionOffsets)
-                    _offsetStoreChannel.Writer.TryWrite(new TopicPartitionOffset(tp, offset));
+                    MarkOffsetCommitted(new TopicPartitionOffset(tp, offset));
 
                 TradesPersisted.Add(recordCount);
                 _logger.LogBatchSaved(recordCount, sw.ElapsedMilliseconds);
                 return;
             }
-            catch (Exception ex) when (ex is SocketException or NpgsqlException && attempt < maxRetries)
+            // Only transient infrastructure failures are retried; permanent SQL/schema
+            // errors fail fast instead of stalling the pipeline for 15 seconds.
+            catch (Exception ex) when (ex is SocketException or NpgsqlException { IsTransient: true })
             {
+                if (attempt == maxRetries)
+                {
+                    _logger.LogCritical(ex, "Failed to persist trades batch after {Max} attempts.", maxRetries);
+                    throw new InvalidOperationException("Postgres persistence failed permanently.", ex);
+                }
+
                 _logger.LogWarning(
                     "Database write failed (Attempt {Attempt}/{Max}). Retrying in {Delay}ms... Error: {Msg}",
                     attempt, maxRetries, retryDelay.TotalMilliseconds, ex.Message);
@@ -410,54 +493,47 @@ public sealed class Worker : BackgroundService
                 await Task.Delay(retryDelay, ct).ConfigureAwait(false);
                 retryDelay *= 2;
             }
-
-        _logger.LogCritical("Failed to persist trades batch after {Max} retries.", maxRetries);
-        throw new InvalidOperationException("Postgres persistence failed permanently.");
     }
 
-    private async Task RedisPublisherLoopAsync(CancellationToken token)
+    private async Task RedisPublisherLoopAsync()
     {
         var redisDb = _redis.GetDatabase();
-        var latestBySymbol = new Dictionary<string, TradeExecuted>(StringComparer.Ordinal);
+        var latestBySymbol = new Dictionary<string, long>(StringComparer.Ordinal);
 
         try
         {
-            while (await _redisChannel.Reader.WaitToReadAsync(token).ConfigureAwait(false))
+            // Drains committed trades until the channel is completed by ExecuteAsync.
+            while (await _redisChannel.Reader.WaitToReadAsync(CancellationToken.None).ConfigureAwait(false))
             {
                 latestBySymbol.Clear();
 
-                // Keep only the newest trade per symbol: a fast symbol can no longer starve
-                // every other symbol out of the ticker update.
-                while (_redisChannel.Reader.TryRead(out var trade))
-                    latestBySymbol[trade.Symbol] = trade;
+                // Coalesce whatever queued up while the previous publish was in flight.
+                while (_redisChannel.Reader.TryRead(out var update))
+                    latestBySymbol[update.Symbol] = update.Price;
 
-                foreach (var (_, trade) in latestBySymbol)
-                    try
-                    {
-                        var payload = FormatRedisPayload(trade.Symbol, trade.Price);
+                if (latestBySymbol.Count == 0) continue;
 
-                        await redisDb.StringSetAsync(
-                            $"ticker:{trade.Symbol}",
-                            trade.Price,
-                            flags: CommandFlags.FireAndForget).ConfigureAwait(false);
+                var batchTasks = new List<Task>(latestBySymbol.Count * 2);
+                foreach (var (symbol, price) in latestBySymbol)
+                {
+                    var payload = FormatRedisPayload(symbol, price);
+                    batchTasks.Add(redisDb.StringSetAsync($"ticker:{symbol}", price));
+                    batchTasks.Add(redisDb.PublishAsync(RedisChannel.Literal("market_updates"), payload));
+                }
 
-                        await redisDb.PublishAsync(
-                            RedisChannel.Literal("market_updates"),
-                            payload,
-                            CommandFlags.FireAndForget).ConfigureAwait(false);
-
-                        TickerUpdates.Add(1);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning("Redis ticker update failed for {Symbol}: {Message}",
-                            trade.Symbol, ex.Message);
-                    }
-
-                await Task.Delay(10, token).ConfigureAwait(false);
+                try
+                {
+                    await Task.WhenAll(batchTasks).WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                    TickerUpdates.Add(latestBySymbol.Count);
+                }
+                catch (Exception ex)
+                {
+                    // Redis failures are now visible instead of being swallowed by FireAndForget.
+                    _logger.LogWarning("Redis ticker update failed: {Message}", ex.Message);
+                }
             }
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
         }
     }
@@ -499,4 +575,3 @@ internal static partial class TradeProcessorLogExtensions
         Message = "Saved {Count:N0} trades to database in {Time}ms")]
     public static partial void LogBatchSaved(this ILogger logger, int count, long time);
 }
-

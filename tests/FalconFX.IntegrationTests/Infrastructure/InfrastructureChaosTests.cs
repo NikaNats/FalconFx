@@ -1,6 +1,4 @@
-﻿using System.Reflection;
-using System.Threading.Channels;
-using Confluent.Kafka;
+﻿using Confluent.Kafka;
 using FalconFX.Protos;
 using FalconFX.TradeProcessor;
 using FalconFX.TradeProcessor.Data;
@@ -9,6 +7,7 @@ using Google.Protobuf;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using NSubstitute;
@@ -163,8 +162,10 @@ public class InfrastructureChaosTests : IAsyncLifetime
             })
             .Build();
 
+        var subscribed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var retryObserved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var worker = new Worker(
-            NullLogger<Worker>.Instance,
+            new WorkerSpyLogger(subscribed, retryObserved),
             serviceProvider,
             mockConsumer,
             mockRedis,
@@ -174,44 +175,33 @@ public class InfrastructureChaosTests : IAsyncLifetime
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var workerTask = worker.StartAsync(cts.Token);
 
-        await Task.Delay(3000, cancellationToken);
+        // Deterministic startup barrier: Kafka metadata, topic and schema are ready and the
+        // consumer has subscribed (EventId 302) before we pause PostgreSQL.
+        await subscribed.Task.WaitAsync(TimeSpan.FromSeconds(15), cancellationToken);
 
-        var record = new TradeRecord
-        {
-            TradeId = 1,
-            MakerOrderId = 1,
-            TakerOrderId = 2,
-            Price = 10050,
-            Quantity = 10,
-            Symbol = "EURUSD",
-            Timestamp = DateTime.UtcNow.Ticks
-        };
+        var record = new TradeBatchRow(
+            1, 1, 2, 10050, 10, "EURUSD", DateTime.UtcNow.Ticks);
 
         var consumeResult = new TopicPartitionOffset("trades", 0, 1);
 
-        var channelField = typeof(Worker).GetField("_tradeChannel",
-            BindingFlags.NonPublic | BindingFlags.Instance);
-
-        var channel = (Channel<TradeWorkItem>)channelField!.GetValue(worker)!;
-
         await _postgresContainer.PauseAsync(cancellationToken);
 
-        await channel.Writer.WriteAsync(new TradeWorkItem(record, consumeResult), cancellationToken);
+        // No reflection: feed the real batch pipeline through its test seam.
+        await worker.EnqueueWorkItemForTest(new TradeWorkItem(record, consumeResult));
 
-        await Task.Delay(4000, cancellationToken);
+        // Deterministic proof the worker actually hit a transient failure and entered
+        // retry backoff before the database is brought back online.
+        await retryObserved.Task.WaitAsync(TimeSpan.FromSeconds(15), cancellationToken);
 
         await _postgresContainer.UnpauseAsync(cancellationToken);
 
-        await Task.Delay(4000, cancellationToken);
-
-        using (var scope = serviceProvider.CreateScope())
+        // Deterministic polling instead of an arbitrary 4-second sleep.
+        await WaitUntilAsync(async () =>
         {
+            using var scope = serviceProvider.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<TradeDbContext>();
-            var count = await db.Trades.CountAsync(cancellationToken);
-
-            count.Should().Be(1,
-                "the trade should be saved in the database exactly once after the connection is restored");
-        }
+            return await db.Trades.CountAsync(cancellationToken) == 1;
+        }, TimeSpan.FromSeconds(15), cancellationToken);
 
         await cts.CancelAsync();
         try
@@ -221,6 +211,54 @@ public class InfrastructureChaosTests : IAsyncLifetime
         catch (OperationCanceledException)
         {
         }
+    }
+
+    private sealed class WorkerSpyLogger(
+        TaskCompletionSource subscribed,
+        TaskCompletionSource retryObserved) : ILogger<Worker>
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+        {
+            var msg = formatter(state, exception);
+            if (eventId.Id == 302 || msg.Contains("Listening to topic", StringComparison.Ordinal))
+                subscribed.TrySetResult();
+            else if (logLevel == LogLevel.Warning &&
+                     msg.Contains("Database write failed", StringComparison.Ordinal))
+                retryObserved.TrySetResult();
+        }
+    }
+
+    private static async Task WaitUntilAsync(
+        Func<Task<bool>> predicate,
+        TimeSpan timeout,
+        CancellationToken cancellationToken)
+    {
+        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(timeout);
+
+        while (!timeoutCts.IsCancellationRequested)
+        {
+            if (await predicate()) return;
+            try
+            {
+                await Task.Delay(100, timeoutCts.Token);
+            }
+            catch (OperationCanceledException) when (timeoutCts.IsCancellationRequested)
+            {
+                break;
+            }
+        }
+
+        throw new TimeoutException($"Condition was not met within {timeout}.");
     }
 
     private sealed class TestProtobufSubmitOrderSerializer : ISerializer<SubmitOrderRequest>

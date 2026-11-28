@@ -30,18 +30,22 @@ public sealed class RedisSubscriber : BackgroundService
         GatewayMeter.CreateCounter<long>("gateway.updates.broadcasted", "broadcasts",
             "Total updates pushed to SignalR clients");
 
-    // .NET 9/10 Alternate Lookup Dictionary for Zero-Allocation ReadOnlySpan<char> string pooling
-    private static readonly ConcurrentDictionary<string, string> SymbolPool = new();
-
-    private static readonly ConcurrentDictionary<string, string>.AlternateLookup<ReadOnlySpan<char>> SymbolLookup =
-        SymbolPool.GetAlternateLookup<ReadOnlySpan<char>>();
+    // Instance-scoped: no cross-test pollution and no global state shared between hosts.
+    private readonly ConcurrentDictionary<string, string> _symbolPool = new();
+    private readonly ConcurrentDictionary<string, string>.AlternateLookup<ReadOnlySpan<char>> _symbolLookup;
+    private int _pooledSymbolCount;
 
     private readonly IConfiguration _config;
     private readonly IHubContext<MarketHub, IMarketClient> _hubContext;
     private readonly ILogger<RedisSubscriber> _logger;
 
-    // Channel decouples Redis Pub/Sub receiving from SignalR WebSocket broadcasting (DropOldest prevents backpressure)
-    private readonly Channel<(string Symbol, long Price)> _marketChannel;
+    // Per-symbol coalescing: a burst of 10,000 EURUSD ticks cannot evict a pending GBPUSD
+    // update. Only the latest price per symbol is retained until the broadcaster consumes it.
+    private readonly ConcurrentDictionary<string, long> _dirtyPrices = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _queuedSymbols = new(StringComparer.Ordinal);
+    private readonly Channel<string> _dirtySymbols = Channel.CreateUnbounded<string>(
+        new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+
     private readonly IConnectionMultiplexer _redis;
 
     public RedisSubscriber(
@@ -54,14 +58,11 @@ public sealed class RedisSubscriber : BackgroundService
         _redis = redis ?? throw new ArgumentNullException(nameof(redis));
         _hubContext = hubContext ?? throw new ArgumentNullException(nameof(hubContext));
         _config = config ?? throw new ArgumentNullException(nameof(config));
-
-        _marketChannel = Channel.CreateBounded<(string Symbol, long Price)>(new BoundedChannelOptions(10_000)
-        {
-            FullMode = BoundedChannelFullMode.DropOldest,
-            SingleReader = true,
-            SingleWriter = false
-        });
+        _symbolLookup = _symbolPool.GetAlternateLookup<ReadOnlySpan<char>>();
     }
+
+    /// <summary>Exposed for tests without reflection.</summary>
+    internal IReadOnlyDictionary<string, string> PooledSymbols => _symbolPool;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -76,14 +77,7 @@ public sealed class RedisSubscriber : BackgroundService
 
         try
         {
-            // Dedicated Task for broadcasting to SignalR clients (Eliminates ThreadPool task flooding)
-            var broadcastTask = Task.Factory.StartNew(
-                    () => SignalRBroadcastLoopAsync(stoppingToken),
-                    stoppingToken,
-                    TaskCreationOptions.LongRunning,
-                    TaskScheduler.Default)
-                .Unwrap();
-
+            var broadcastTask = Task.Run(() => SignalRBroadcastLoopAsync(stoppingToken), CancellationToken.None);
             await broadcastTask.ConfigureAwait(false);
         }
         finally
@@ -129,18 +123,21 @@ public sealed class RedisSubscriber : BackgroundService
             var charCount = Encoding.UTF8.GetChars(symbolBytes, charBuffer);
             ReadOnlySpan<char> symbolChars = charBuffer[..charCount];
 
-            if (!SymbolLookup.TryGetValue(symbolChars, out var symbol))
+            if (!_symbolLookup.TryGetValue(symbolChars, out var symbol))
             {
                 symbol = symbolChars.ToString();
-                // Bounded pool: an attacker cannot grow this dictionary without limit
-                if (SymbolPool.Count < MaxPooledSymbols)
-                    SymbolPool.TryAdd(symbol, symbol);
+                // Atomic counter avoids acquiring every bucket lock on each lookup miss.
+                if (Volatile.Read(ref _pooledSymbolCount) < MaxPooledSymbols &&
+                    _symbolPool.TryAdd(symbol, symbol))
+                    Interlocked.Increment(ref _pooledSymbolCount);
             }
 
             UpdatesReceivedCounter.Add(1);
 
-            // Push update to Channel without spawning unmonitored ThreadPool Tasks
-            _marketChannel.Writer.TryWrite((symbol, price));
+            // Coalesce by symbol: overwrite the pending price, enqueue the key only once.
+            _dirtyPrices[symbol] = price;
+            if (_queuedSymbols.TryAdd(symbol, 0))
+                _dirtySymbols.Writer.TryWrite(symbol);
         }
         catch (Exception ex)
         {
@@ -152,11 +149,15 @@ public sealed class RedisSubscriber : BackgroundService
     {
         try
         {
-            while (await _marketChannel.Reader.WaitToReadAsync(token).ConfigureAwait(false))
-            while (_marketChannel.Reader.TryRead(out var update))
+            while (await _dirtySymbols.Reader.WaitToReadAsync(token).ConfigureAwait(false))
+            while (_dirtySymbols.Reader.TryRead(out var symbol))
+            {
+                _queuedSymbols.TryRemove(symbol, out _);
+                if (!_dirtyPrices.TryRemove(symbol, out var price)) continue;
+
                 try
                 {
-                    await _hubContext.Clients.All.ReceiveMarketUpdate(update.Symbol, update.Price)
+                    await _hubContext.Clients.All.ReceiveMarketUpdate(symbol, price)
                         .ConfigureAwait(false);
 
                     UpdatesBroadcastedCounter.Add(1);
@@ -167,6 +168,7 @@ public sealed class RedisSubscriber : BackgroundService
                     // failure still needs to be visible in telemetry.
                     _logger.LogBroadcastFailure(ex.Message);
                 }
+            }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {

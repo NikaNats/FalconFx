@@ -1,14 +1,14 @@
 using Confluent.Kafka;
 using FalconFX.ServiceDefaults;
 using FalconFX.TradeProcessor.Data;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Npgsql;
 
 namespace FalconFX.TradeProcessor;
 
 /// <summary>
 ///     Registers the TradeProcessor service graph. Kept separate from top-level
-///     <c>Program</c> so the DI composition (in particular the <see cref="NpgsqlDataSource" />
-///     required by the binary COPY path) can be asserted by tests without starting the host.
+///     <c>Program</c> so the DI composition can be asserted by tests without starting the host.
 /// </summary>
 internal static class TradeProcessorRegistration
 {
@@ -28,6 +28,7 @@ internal static class TradeProcessorRegistration
             settings.Config.FetchMaxBytes = 10_000_000; // 10MB batch capacity
             settings.Config.MaxPollIntervalMs = 300000;
             settings.Config.SocketTimeoutMs = 30000;
+            settings.Config.ApplyKafkaSecurity(builder.Configuration);
         });
 
         // 2. Configure PostgreSQL
@@ -57,6 +58,13 @@ internal static class TradeProcessorRegistration
 
         builder.AddRedisClient("redis");
         builder.Services.AddHostedService<Worker>();
+
+        // 3. Real readiness checks (PostgreSQL, Kafka, Redis) alongside the "self" liveness check.
+        builder.Services.AddHealthChecks()
+            .AddCheck<PostgresHealthCheck>("postgres", tags: ["ready"])
+            .AddFalconKafkaCheck()
+            .AddCheck<RedisHealthCheck>("redis", tags: ["ready"]);
+        builder.Services.AddSingleton<IHealthCheckPublisher, LoggingHealthCheckPublisher>();
 
         return builder;
     }

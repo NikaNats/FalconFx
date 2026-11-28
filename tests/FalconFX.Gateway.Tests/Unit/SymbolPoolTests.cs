@@ -1,6 +1,4 @@
-﻿using System.Collections;
-using System.Reflection;
-using FalconFX.Gateway.Hubs;
+﻿using FalconFX.Gateway.Hubs;
 using FalconFX.Gateway.Workers;
 using FluentAssertions;
 using Microsoft.AspNetCore.SignalR;
@@ -15,7 +13,7 @@ namespace FalconFX.Gateway.Tests.Unit;
 public class SymbolPoolTests
 {
     [Fact]
-    public void SymbolPool_ShouldReuseSameStringInstance_ToPreventGCAllocations()
+    public void SymbolPool_ShouldReuseSameStringInstance_AndBeInstanceScoped()
     {
         // Arrange
         var redis = Substitute.For<IConnectionMultiplexer>();
@@ -32,14 +30,14 @@ public class SymbolPoolTests
         // Act: pipe EURUSD through 1000 times
         for (var i = 0; i < 1000; i++) subscriber.ProcessMessage("EURUSD:10000");
 
-        // Assert: SymbolPool must contain a single entry
-        var symbolPoolField = typeof(RedisSubscriber).GetField("SymbolPool",
-            BindingFlags.NonPublic | BindingFlags.Static);
+        // Assert: no reflection, no static shared state between tests.
+        subscriber.PooledSymbols.Should().ContainKey("EURUSD");
+        subscriber.PooledSymbols["EURUSD"].Should().Be("EURUSD");
+        subscriber.PooledSymbols.Should().HaveCount(1);
 
-        var poolDict = symbolPoolField!.GetValue(null) as IDictionary;
-
-        poolDict.Should().NotBeNull();
-        poolDict!.Contains("EURUSD").Should().BeTrue();
-        poolDict.Count.Should().BeGreaterThanOrEqualTo(1);
+        // A second subscriber starts with an empty pool (zero cross-test pollution).
+        var other = new RedisSubscriber(
+            NullLogger<RedisSubscriber>.Instance, redis, hubContext, config);
+        other.PooledSymbols.Should().BeEmpty();
     }
 }

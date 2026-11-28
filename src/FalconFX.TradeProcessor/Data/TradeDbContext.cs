@@ -21,6 +21,26 @@ public class TradeDbContext(DbContextOptions<TradeDbContext> options) : DbContex
     }
 }
 
+/// <summary>Value-type row used by the zero-allocation binary COPY batch path.</summary>
+public readonly record struct TradeBatchRow(
+    long TradeId,
+    long MakerOrderId,
+    long TakerOrderId,
+    long Price,
+    long Quantity,
+    string Symbol,
+    long Timestamp)
+{
+    public static TradeBatchRow FromProto(TradeExecuted proto) => new(
+        proto.Id,
+        proto.MakerOrderId,
+        proto.TakerOrderId,
+        proto.Price,
+        proto.Quantity,
+        proto.Symbol,
+        proto.Timestamp);
+}
+
 public class TradeRecord
 {
     public long Id { get; set; }

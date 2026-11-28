@@ -1,28 +1,32 @@
 using System.Text;
+using FalconFX.Gateway;
 using FalconFX.Gateway.Hubs;
 using FalconFX.Gateway.Workers;
 using FalconFX.ServiceDefaults;
-using StackExchange.Redis;
 
 Console.OutputEncoding = Encoding.UTF8;
 
 var builder = WebApplication.CreateBuilder(args);
 
 builder.AddServiceDefaults();
+var authEnabled = builder.AddFalconJwtAuthentication();
+builder.AddFalconRateLimiting();
 
 // 1. Add Redis Client
-var redisConnectionString = builder.Configuration.GetConnectionString("redis");
-if (string.IsNullOrWhiteSpace(redisConnectionString))
+if (string.IsNullOrWhiteSpace(builder.Configuration.GetConnectionString("redis")))
     throw new InvalidOperationException("Redis connection string 'redis' is missing.");
 
 builder.AddRedisClient("redis");
 
-// 2. Configure SignalR with Redis Backplane for Horizontal Scaling
+// Real readiness probe: Redis must answer PING within two seconds.
+builder.Services.AddHealthChecks()
+    .AddCheck<RedisHealthCheck>("redis", tags: ["ready"]);
+
+// 2. Configure SignalR. No Redis backplane: every Gateway instance subscribes to the market
+//    data channel itself and serves its own clients, so a backplane would deliver each update
+//    once per instance.
 builder.Services.AddSignalR()
-    .AddStackExchangeRedis(redisConnectionString, options =>
-    {
-        options.Configuration.ChannelPrefix = RedisChannel.Literal("FalconFX.SignalR");
-    });
+    .AddMessagePackProtocol(); // binary for .NET/TS clients; JSON stays active for index.html
 
 // 3. Register Background Worker (Redis Listener)
 builder.Services.AddHostedService<RedisSubscriber>();
@@ -54,6 +58,18 @@ builder.Services.AddCors(options =>
 
 var app = builder.Build();
 
+// Must run first so that rate limiting sees the real client address.
+app.UseFalconForwardedHeaders();
+
+app.Use((context, next) =>
+{
+    var headers = context.Response.Headers;
+    headers.XContentTypeOptions = "nosniff";
+    headers.ContentSecurityPolicy = "base-uri 'none'; object-src 'none'; frame-ancestors 'none'";
+    headers["Referrer-Policy"] = "no-referrer";
+    return next(context);
+});
+
 app.MapDefaultEndpoints();
 
 // Enable Static Files (Serves index.html from wwwroot)
@@ -61,9 +77,24 @@ app.UseDefaultFiles();
 app.UseStaticFiles();
 
 app.UseCors("GatewayCors");
+app.UseRateLimiter();
 
-// Map SignalR Hub
-app.MapHub<MarketHub>("/markethub");
+if (authEnabled)
+{
+    app.UseAuthentication();
+    app.UseAuthorization();
+}
+else
+{
+    app.Logger.LogWarning(
+        "Auth:Authority is not configured (Development mode) -> endpoint authentication disabled.");
+}
+
+// Authorization is applied by endpoint routing, never by a hardcoded attribute.
+var hubEndpoint = app.MapHub<MarketHub>("/markethub")
+    .RequireRateLimiting(RateLimitingExtensions.EdgePolicyName);
+if (authEnabled)
+    hubEndpoint.RequireAuthorization();
 
 // Fallback for SPA (Single Page Application)
 app.MapFallbackToFile("index.html");
