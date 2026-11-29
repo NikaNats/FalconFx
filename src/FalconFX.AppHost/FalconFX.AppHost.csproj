@@ -1,21 +1,16 @@
-﻿<Project Sdk="Aspire.AppHost.Sdk/13.6.5">
+﻿<Project Sdk="Microsoft.NET.Sdk">
 
 	<PropertyGroup>
 		<OutputType>Exe</OutputType>
-		<TargetFramework>net10.0</TargetFramework>
+		<TargetFramework>net11.0</TargetFramework>
 		<ImplicitUsings>enable</ImplicitUsings>
 		<Nullable>enable</Nullable>
 		<UserSecretsId>falcon-fx-apphost-13</UserSecretsId>
 	</PropertyGroup>
 
 	<ItemGroup>
-		<ProjectReference Include="..\FalconFX.MatchingEngine\FalconFX.MatchingEngine.csproj" />
-		<ProjectReference Include="..\FalconFX.MarketMaker\FalconFX.MarketMaker.csproj" />
-		<ProjectReference Include="..\FalconFX.TradeProcessor\FalconFX.TradeProcessor.csproj" />
-		<ProjectReference Include="..\FalconFX.Gateway\FalconFX.Gateway.csproj" />
-	</ItemGroup>
-
-	<ItemGroup>
+		<PackageReference Include="Aspire.Hosting.AppHost" />
+		<PackageReference Include="Aspire.Hosting.Dotnet" />
 		<PackageReference Include="Aspire.Hosting.Kafka" />
 		<PackageReference Include="Aspire.Hosting.PostgreSQL" />
 		<PackageReference Include="Aspire.Hosting.Redis" />

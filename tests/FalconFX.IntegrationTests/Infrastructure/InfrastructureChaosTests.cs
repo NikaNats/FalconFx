@@ -19,10 +19,10 @@ namespace FalconFX.IntegrationTests.Infrastructure;
 
 public class InfrastructureChaosTests : IAsyncLifetime
 {
-    private readonly KafkaContainer _kafkaContainer = new KafkaBuilder("confluentinc/cp-kafka:7.6.12")
+    private readonly KafkaContainer _kafkaContainer = new KafkaBuilder("confluentinc/cp-kafka:8.4.1")
         .Build();
 
-    private readonly PostgreSqlContainer _postgresContainer = new PostgreSqlBuilder("postgres:17")
+    private readonly PostgreSqlContainer _postgresContainer = new PostgreSqlBuilder("postgres:18.6")
         .WithDatabase("trade-db")
         .WithUsername("postgres")
         .WithPassword("postgres")
@@ -62,7 +62,6 @@ public class InfrastructureChaosTests : IAsyncLifetime
         };
 
         using var consumer = new ConsumerBuilder<Ignore, byte[]>(consumerConfig).Build();
-        consumer.Subscribe("orders");
 
         for (long i = 1; i <= 5; i++)
             await producer.ProduceAsync("orders", new Message<long, SubmitOrderRequest>
@@ -70,6 +69,10 @@ public class InfrastructureChaosTests : IAsyncLifetime
                 Key = i,
                 Value = new SubmitOrderRequest { Id = i, Price = 100, Quantity = 10, Side = 1 }
             }, cancellationToken);
+
+        // Subscribe once the topic exists; earlier, the consumer can queue an "unknown topic"
+        // error that a later Consume call throws.
+        consumer.Subscribe("orders");
 
         await _kafkaContainer.PauseAsync(cancellationToken);
 

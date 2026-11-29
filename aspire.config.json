@@ -1,0 +1,5 @@
+{
+  "appHost": {
+    "path": "src/FalconFX.AppHost/FalconFX.AppHost.csproj"
+  }
+}

@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk.Worker">
 
 	<PropertyGroup>
-		<TargetFramework>net10.0</TargetFramework>
+		<TargetFramework>net11.0</TargetFramework>
 		<ServerGarbageCollection>true</ServerGarbageCollection>
 		<ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
 		<TieredPGO>true</TieredPGO>
@@ -13,6 +13,9 @@
 	<ItemGroup>
 		<PackageReference Include="Aspire.Confluent.Kafka" />
 		<PackageReference Include="Aspire.Npgsql.EntityFrameworkCore.PostgreSQL" />
+		<!-- The Aspire integration has no stable .NET 11 release yet and would pull EF Core 10;
+		     this reference lifts the provider (and EF Core) to 11. -->
+		<PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" />
 		<PackageReference Include="Aspire.StackExchange.Redis" />
 		<PackageReference Include="Google.Protobuf" />
 		<PackageReference Include="Grpc.Tools">

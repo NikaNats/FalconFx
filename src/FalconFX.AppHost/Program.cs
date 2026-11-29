@@ -1,5 +1,4 @@
 using System.Text;
-using Projects;
 
 namespace FalconFX.AppHost;
 
@@ -42,7 +41,8 @@ public class AppHostProgram
         // 4. Matching Engine. In benchmark/E2E runs Kafka and PostgreSQL are ephemeral, so
         //    a snapshot left in the service's bin folder would seek past fresh offsets on the
         //    next run. Disable snapshots for those runs via the same BENCHMARK_MODE flag.
-        var matchingEngine = builder.AddProject<FalconFX_MatchingEngine>("matching-engine")
+        var matchingEngine = builder.AddDotnetProject("matching-engine",
+                "../FalconFX.MatchingEngine/FalconFX.MatchingEngine.csproj")
             .WithReference(kafka)
             .WaitFor(kafka);
 
@@ -50,7 +50,8 @@ public class AppHostProgram
             matchingEngine = matchingEngine.WithEnvironment("BENCHMARK_MODE", "true");
 
         // 5. Market Maker
-        var marketMaker = builder.AddProject<FalconFX_MarketMaker>("market-maker")
+        var marketMaker = builder.AddDotnetProject("market-maker",
+                "../FalconFX.MarketMaker/FalconFX.MarketMaker.csproj")
             .WithReference(kafka)
             .WaitFor(kafka)
             .WaitFor(matchingEngine);
@@ -60,7 +61,8 @@ public class AppHostProgram
             marketMaker = marketMaker.WithEnvironment("BENCHMARK_MODE", "true");
 
         // 6. Trade Processor
-        var tradeProcessor = builder.AddProject<FalconFX_TradeProcessor>("trade-processor")
+        var tradeProcessor = builder.AddDotnetProject("trade-processor",
+                "../FalconFX.TradeProcessor/FalconFX.TradeProcessor.csproj")
             .WithReference(kafka)
             .WithReference(tradeDb)
             .WithReference(redis)
@@ -69,7 +71,8 @@ public class AppHostProgram
             .WaitFor(redis);
 
         // 7. Gateway
-        var gateway = builder.AddProject<FalconFX_Gateway>("gateway")
+        var gateway = builder.AddDotnetProject("gateway",
+                "../FalconFX.Gateway/FalconFX.Gateway.csproj")
             .WithReference(redis)
             .WaitFor(redis)
             .WithExternalHttpEndpoints(); // Serves wwwroot/index.html & SignalR

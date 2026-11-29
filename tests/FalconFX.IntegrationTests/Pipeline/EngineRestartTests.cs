@@ -19,7 +19,7 @@ public class EngineRestartTests : IAsyncLifetime
 {
     private static readonly TimeSpan WaitLimit = TimeSpan.FromSeconds(45);
 
-    private readonly KafkaContainer _kafka = new KafkaBuilder("confluentinc/cp-kafka:7.6.12").Build();
+    private readonly KafkaContainer _kafka = new KafkaBuilder("confluentinc/cp-kafka:8.4.1").Build();
     private readonly string _snapshotDirectory = Directory.CreateTempSubdirectory("falconfx-restart-").FullName;
 
     private string SnapshotFile => Path.Combine(_snapshotDirectory, "orderbook.snapshot.bin");
