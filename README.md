@@ -1,14 +1,14 @@
 # FalconFX 🚀
 
-[![.NET 10](https://img.shields.io/badge/.NET-10.0-512BD4?logo=dotnet)](https://dotnet.microsoft.com/)
-[![Aspire](https://img.shields.io/badge/Aspire-13.6-512BD4?logo=dotnet)](https://learn.microsoft.com/dotnet/aspire/)
+[![.NET 11](https://img.shields.io/badge/.NET-11.0-512BD4?logo=dotnet)](https://dotnet.microsoft.com/)
+[![Aspire](https://img.shields.io/badge/Aspire-17.0-512BD4?logo=dotnet)](https://aspire.dev/)
 [![Kafka](https://img.shields.io/badge/Kafka-Event%20Streaming-231F20?logo=apache-kafka)](https://kafka.apache.org/)
 [![Redis](https://img.shields.io/badge/Redis-Real--time-DC382D?logo=redis)](https://redis.io/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Time--Series-4169E1?logo=postgresql)](https://www.postgresql.org/)
 [![Docker](https://img.shields.io/badge/Docker-Containerized-2496ED?logo=docker)](https://www.docker.com/)
 [![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-Observability-000000?logo=opentelemetry)](https://opentelemetry.io/)
 
-A production-grade **High-Frequency Trading (HFT) Simulation** engine built on **.NET 10 / C# 14** and **.NET Aspire 13.6**, demonstrating enterprise-level microservices architecture with low-latency performance optimizations for financial systems.
+A production-grade **High-Frequency Trading (HFT) Simulation** engine built on **.NET 11 / C# 15** and **Aspire 17**, demonstrating enterprise-level microservices architecture with low-latency performance optimizations for financial systems.
 
 The pipeline is **at-least-once and crash-consistent** for single-shard matching on a surviving Kafka log: offsets advance only across a contiguous prefix of orders whose trades were acknowledged by the broker, and only up to the last durable, SHA-256-checked OrderBook snapshot. Trades reach PostgreSQL before any ticker is published to Redis. `InsertedAt` is stamped by `clock_timestamp()` in the inserting statement, just before `COMMIT`, so the derived latency does not include the commit flush.
 
@@ -16,7 +16,7 @@ The matching thread does not allocate per order (asserted by a test with a stub 
 
 ## 🎯 Overview
 
-FalconFX simulates an electronic trading ecosystem. The figures in this paragraph were measured on earlier code (current before/after numbers are in [BENCHMARKS.md](BENCHMARKS.md)). Under BenchmarkDotNet micro-benchmarks, the core matching engine algorithm handles **~61.3 Million orders per second** at a single-core level with **~16.3 nanoseconds** of amortized time per order. On a fully distributed network level with active Kafka event streams and PostgreSQL bulk persistence, the end-to-end system sustains **~39,700 orders per second** in a representative clean run (up to **66,500+ orders/sec** observed) at **~0.025 ms amortized time per order** — the inverse of throughput, not a per-order latency. True per-trade latency is measured separately as percentiles of `InsertedAt - trade.Timestamp` read back from PostgreSQL, because network and batching effects make a single "average latency" number meaningless.
+FalconFX simulates an electronic trading ecosystem. Measured on .NET 11 on one laptop (methods and ranges in [BENCHMARKS.md](BENCHMARKS.md)): the matching engine thread processes **~3.0 million orders per second** when fed from memory, without allocating per order; the order book takes **~33 ns per order** in a mixed-price BenchmarkDotNet run; and a 50,000-order burst through Kafka, the engine and PostgreSQL completes in **~1.8 s (~27,000 orders per second)** on a single local broker. Throughput is elapsed time divided into order count, not a per-order latency. Trade latency is measured separately as percentiles of `InsertedAt - trade.Timestamp` read back from PostgreSQL.
 
 The system employs zero-allocation matching algorithms, lock-free data structures, and event-driven architecture to maintain performance, durability, and observability.
 
@@ -190,19 +190,21 @@ Distributed tracing and metrics via OpenTelemetry:
 
 ## 🏆 Performance Metrics
 
-Based on automated E2E system testing (under BenchmarkDotNet and Aspire test runners):
+Medians of repeated runs on .NET 11, with a stub producer or a single local Kafka broker as noted:
 
 | Metric | Value | Notes |
 |--------|-------|-------|
-| **Core Throughput (L1)** | ~61,300,000 orders/sec | Pure C# OrderBook Algorithm |
-| **Pipeline Throughput (L2)** | ~2,891,000 orders/sec | Protobuf parsing + Channels + Engine Worker |
-| **System E2E Throughput (L3)**| ~39,700 orders/sec (up to 66,500 observed) | End-to-end network, Kafka, and PostgreSQL persistence |
-| **E2E Amortized Time / Order** | ~0.025 ms (25 μs) | Inverse throughput — **not** per-order latency |
-| **Trade → DB Latency (p50/p95/p99)** | 13.2 / 31.2 / 33.9 ms | `clock_timestamp()` at insert minus trade timestamp, excludes commit flush |
-| **Memory Allocation** | ~0 bytes/order | Matching thread only; excludes Kafka consume and serialization |
-| **GC Pressure** | Minimal | Gen0/1/2 = 0 in the hot path |
+| **Order Book (L1)** | ~33 ns/order, 0 B | BenchmarkDotNet, 1,000 mixed-price orders |
+| **Tick-to-Trade (L0)** | ~14.6 M orders/sec, p50 65 ns | Risk check + match on one pinned core; percentiles of 1,000-order batch averages |
+| **Matching Engine Thread** | ~3.0 M orders/sec | Fed from memory; excludes Kafka and protobuf |
+| **Internal Pipeline (L2)** | ~1.7 M orders/sec | Protobuf parsing + Channels + engine thread |
+| **System E2E Throughput (L3)** | ~27,100 orders/sec (24,400–27,300) | 50,000-order burst through Kafka and PostgreSQL |
+| **E2E Elapsed Time / Order** | ~37 μs | Inverse throughput, **not** per-order latency |
+| **Trade → DB Latency (p50/p95/p99)** | 1,009 / 1,315 / 1,329 ms | Under the burst, so mostly queueing; excludes commit flush |
+| **Memory Allocation** | 0.00 bytes/order (0.06 with snapshots) | Engine thread measurement; excludes Kafka consume and serialization |
+| **GC Collections** | 0 Gen0 / 0 Gen2 | During 3,000,000 timed orders in the engine thread measurement |
 
-*Historical figures from earlier code, tested on: Intel Core i7-12700H (14C/20T) | Windows 11 (25H2). Newer before/after measurements are in [BENCHMARKS.md](BENCHMARKS.md).*
+*Measured 2026-11-29 on an Intel Core i7-12700H (14C/20T), Windows 11 Pro, .NET 11.0.0. See [BENCHMARKS.md](BENCHMARKS.md) for the .NET 10 comparison and how to reproduce.*
 
 ## 📦 Project Structure
 
@@ -276,8 +278,9 @@ FalconFX/
 
 ### Prerequisites
 
-- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
+- [.NET 11 SDK](https://dotnet.microsoft.com/download/dotnet/11.0)
 - [Docker Desktop](https://www.docker.com/products/docker-desktop)
+- [Aspire CLI](https://aspire.dev/get-started/install-cli/) 17 (optional: `dotnet run` fetches a matching version when no compatible one is on `PATH`)
 
 ### Run with .NET Aspire
 
@@ -292,6 +295,14 @@ FalconFX/
    cd src/FalconFX.AppHost
    dotnet run
    ```
+
+   This runs the Debug build. Since Aspire 17, `dotnet run` hands the AppHost to the Aspire CLI, which ignores `-c Release`. To run the whole system in Release, turn that hand-off off for the command:
+
+   ```bash
+   ASPIRE_SUPPRESS_CLI_RUN_HOOK=true dotnet run -c Release
+   ```
+
+   In PowerShell, set `$env:ASPIRE_SUPPRESS_CLI_RUN_HOOK = "true"` first.
 
 3. **Access the Aspire Dashboard**
 
@@ -403,7 +414,16 @@ dotnet test tests/FalconFX.TradeProcessor.Tests/FalconFX.TradeProcessor.Tests.cs
 
 Integration and chaos tests (`tests/FalconFX.IntegrationTests`) boot real Kafka/PostgreSQL/Redis containers through Aspire or Testcontainers and **require a healthy Docker daemon**. Without Docker they fail during `app.StartAsync()` with `Container runtime 'docker' was found but appears to be unhealthy`; this is an environment limitation, not a code failure.
 
-**Current verification (Docker daemon running): `dotnet test --solution FalconFX.slnx` → 110/110 passed, 0 failed, 0 skipped** in Debug, Release, and Release with `FALCONFX_SHARD_COUNT=3`. Compatibility: .NET SDK 10.0.404, Docker Engine 29.9.3, Windows 11.
+**Current verification (Docker daemon running): 110/110 passed, 0 failed, 0 skipped** in Debug, Release, and Release with `FALCONFX_SHARD_COUNT=3`. Compatibility: .NET SDK 11.0.100, Aspire 17.0.0, Docker Engine 29.9.3, Windows 11.
+
+Some AppHost tests use the development data volumes unless `BENCHMARK_MODE=true` is set. To leave those volumes untouched, set it for the integration project, excluding `KafkaIntegrationTests` (the flag keeps MarketMaker idle), and run that class separately without it:
+
+```bash
+P=tests/FalconFX.IntegrationTests/FalconFX.IntegrationTests.csproj
+K=FalconFX.IntegrationTests.Infrastructure.KafkaIntegrationTests
+BENCHMARK_MODE=true dotnet test --project $P --filter-not-class $K
+dotnet test --project $P --filter-class $K
+```
 
 Notes on determinism:
 - `BENCHMARK_MODE=true` makes AppHost use ephemeral infrastructure and propagates the flag to MatchingEngine, which disables on-disk snapshots. This prevents a snapshot left in the service's bin folder from seeking past fresh Kafka offsets on the next E2E run.
@@ -456,8 +476,8 @@ Distributed traces include custom spans for:
 
 | Component | Technology | Purpose |
 |-----------|-----------|---------|
-| **Framework** | .NET 10 | Platform features and performance improvements |
-| **Orchestration** | .NET Aspire 13.6 | Service orchestration and observability |
+| **Framework** | .NET 11 | Platform features and performance improvements |
+| **Orchestration** | Aspire 17 | Service orchestration and observability |
 | **Messaging** | Apache Kafka | Event streaming backbone |
 | **Caching** | Redis | Real-time ticker storage and Pub/Sub |
 | **Database** | PostgreSQL | Time-series trade persistence |

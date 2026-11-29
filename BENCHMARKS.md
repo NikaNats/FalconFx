@@ -1,17 +1,224 @@
 # 📊 FalconFX Performance Benchmark Report
 
-> **Environment:** Intel Core i7-12700H (14C/20T) | Windows 11 (25H2) | .NET 10.0.10 (RyuJIT AVX2)  
-> **Runner:** BenchmarkDotNet v0.15.8, Automated Aspire E2E Harness (`Aspire.Hosting.Testing`) & High-Precision HFT Metrics Engine (`Stopwatch` QPC)
+> **Environment:** Intel Core i7-12700H (14C/20T, 31.8 GB) | Windows 11 Pro (build 26300) | .NET SDK 11.0.100, runtime 11.0.0 | Docker Engine 29.9.3  
+> **Runner:** BenchmarkDotNet 0.16.0-preview.2, in-process Aspire 17 end-to-end harness (`Aspire.Hosting.Testing`), `Stopwatch` harnesses  
+> **Measured:** 2026-11-29, Release
+
+## How these numbers were taken
+
+* One benchmark process at a time, on a laptop on AC power with the Windows "Balanced" plan. The machine was idle when the run started.
+* .NET 11 was compared with .NET 10 on the same machine. The two versions alternated run by run, except BenchmarkDotNet, which ran all of .NET 11 and then all of .NET 10.
+* No core pinning, except in the tick-to-trade benchmark, which pins its own thread. This CPU mixes performance and efficiency cores, which adds run-to-run variance.
+* Repeated runs are reported as **median (min–max)**.
+* These are single-machine figures with one local Kafka broker. They do not predict production performance.
 
 ---
 
-## Before / After Measurements
+## ⚡ Summary (.NET 11)
 
-Measured 2026-11-29 on an Intel Core i7-12700H (20 logical CPUs, 31.8 GB), Windows 11 Pro, .NET 10.0.15, Release. **Before** is commit `a9f75c5` plus the uncommitted work that preceded the quality, performance and security fixes; **after** includes those fixes. Both ran on the same machine with the same harness, in separate processes, alternating. Values are medians.
+| Level | What is measured | Throughput | Runs |
+| :--- | :--- | :--- | ---: |
+| **0. Tick-to-trade** | Risk check + order book match + callback, one pinned core | **14.6 M orders/s** (13.0–15.4) | 5 |
+| **1. Order book** (BenchmarkDotNet) | 1,000 mixed-price orders against the book | **33 ns / order**, no allocation | BDN |
+| **Engine thread** | Dedicated matching thread fed from memory, stub producer | **2.97 M orders/s** (2.80–3.03) | 9 |
+| **2. Internal pipeline** | Protobuf parse + channel + engine thread, 500,000 orders | **1.74 M orders/s** (1.65–1.93) | 5 |
+| **3. End to end** | Kafka → engine → Kafka → TradeProcessor → PostgreSQL, 50,000 orders | **27,100 orders/s** (24,400–27,300) | 5 |
+
+The levels measure different things, so their throughputs are not comparable with each other. "Time per order" derived from any of them is elapsed time divided by order count, not a request latency.
+
+---
+
+## 🔁 .NET 10 vs .NET 11
+
+**.NET 10** is commit `58c0551` (runtime 10.0.15, Aspire 13.6.5). **.NET 11** is the upgraded code (runtime 11.0.0, Aspire 17.0.0, updated packages). Matching engine code is the same in both. BenchmarkDotNet 0.16.0-preview.2 was used for both, so the harness does not differ.
+
+### Matching engine thread
+
+100,000 resting orders and 400,000 warm-up orders, then 3,000,000 timed orders alternating rest and match, submitted as fast as the queue accepts them. A stub producer confirms each trade immediately, so **Kafka and protobuf serialization are excluded**. The harness is a throwaway console project and is not part of the repository. Nine runs per version without snapshots, five with.
+
+| Metric | .NET 10, no snapshots | .NET 11, no snapshots | .NET 10, snapshots | .NET 11, snapshots |
+| :--- | ---: | ---: | ---: | ---: |
+| Orders / sec, median | 2.72 M | 2.97 M | 2.61 M | 2.58 M |
+| Range across runs | 2.45–3.03 M | 2.80–3.03 M | 2.48–2.74 M | 2.41–2.65 M |
+| Allocated bytes / order | 0.00 | 0.00 | 0.07 | 0.06 |
+| Gen0 / Gen2 collections | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| Longest pause, median (range) | 6.7 ms (5.8–7.4) | 6.1 ms (5.7–6.2) | 10.3 ms (7.8–11.8) | **20.1 ms** (7.1–21.6) |
+| Working set at end | 84 MiB | 84 MiB | 93 MiB | 93 MiB |
+| Engine construction | 20.9 ms | 19.0 ms | 22.9 ms | 22.7 ms |
+
+* **Throughput:** no clear difference. The ranges overlap.
+* **Memory:** unchanged.
+* **Longest pause with snapshots:** four of the five .NET 11 runs measured 19.9–21.6 ms, against 7.8–11.8 ms on .NET 10. The fifth .NET 11 run measured 7.1 ms. The cause has not been investigated.
+
+### Tick-to-trade and pipeline
+
+Five runs per version.
+
+| Metric | .NET 10 | .NET 11 |
+| :--- | ---: | ---: |
+| Tick-to-trade throughput | 14.35 M/s (13.73–14.92) | 14.64 M/s (13.03–15.40) |
+| Tick-to-trade p50 | 62.4 ns (61.2–66.2) | 65.2 ns (61.7–66.7) |
+| Tick-to-trade p99 | 153 ns (125–184) | 136 ns (109–254) |
+| Pre-trade risk check p50 | 1.8 ns (1.8–1.9) | 1.7 ns (1.7–1.7) |
+| Internal pipeline throughput | 1.77 M/s (1.71–1.92) | 1.74 M/s (1.65–1.93) |
+
+No clear difference in throughput or tick-to-trade latency. The risk check median is 0.1 ns lower on .NET 11, which is too small to matter here.
+
+### BenchmarkDotNet
+
+One BenchmarkDotNet run per version (default job, which repeats each case many times). Lower is better.
+
+| Benchmark | .NET 10 | .NET 11 |
+| :--- | ---: | ---: |
+| `MatchingBenchmark.MatchOrders` (per order) | 33.14 ns | 33.04 ns |
+| `OrderBook` full match, 10,000 orders | 268.5 µs | 247.3 µs |
+| `OrderPool` rent and return, 100,000 | 171.7 µs | 175.9 µs |
+| Heap allocation baseline, 100,000 | 1,033 µs | 991 µs |
+| `XorShift64.Next` | 1.58 ns | 1.63 ns |
+| `Random.Shared.Next` | 1.96 ns | 1.79 ns |
+| Gateway span parsing | 18.08 ns | 18.68 ns |
+| `string.Split` baseline | 30.93 ns | 28.37 ns |
+
+**The 100,000-order book case is unstable and supports no comparison.** The same .NET 10 build gave 4.5 ms (reported as multimodal) in one run and 9.0 ms in another. .NET 11 gave 5.8 ms in its one clean run.
+
+### End to end
+
+50,000-order burst, five runs per version. All ten runs persisted all 25,000 trades.
+
+| Metric | .NET 10 stack | .NET 11 stack |
+| :--- | ---: | ---: |
+| Orders / sec | 6,146 (5,976–10,941) | 27,128 (24,427–27,306) |
+| Total time | 8.14 s (4.57–8.37) | 1.84 s (1.83–2.05) |
+| Trade → DB p50 | 5,645 ms (3,934–5,963) | 1,009 ms (860–1,184) |
+| Trade → DB p95 | 7,591 ms (4,049–7,787) | 1,315 ms (1,179–1,484) |
+| Trade → DB p99 | 7,600 ms (4,058–7,793) | 1,329 ms (1,194–1,507) |
+
+* **The upgraded stack was faster in every run**, and the ranges do not overlap.
+* **The cause is not isolated.** The runtime, Aspire, the Kafka client, Npgsql and the Kafka and PostgreSQL container images all changed together. In four of the five .NET 10 runs, the persisted trade count stopped moving for at least two seconds partway through the burst.
+* **The .NET 10 figures vary between sessions, and latency cannot be credited to the upgrade.** Earlier the same day, comparable .NET 10 code ([below](#quality-fixes-before--after-net-10)) measured a 3.99 s median total (3.55–5.84), still slower than every .NET 11 run here. Its Trade → DB p50 was far **lower** than .NET 11's (104 ms median, range 68–3,129) while its p99 was higher (3,118 ms, 2,151–4,996).
+
+---
+
+## 🎯 Level 0: Tick-to-Trade Latency (.NET 11)
+
+`Sequence check` ➡️ `Pre-trade risk check` ➡️ `Order book match` ➡️ `Trade callback`, on one thread pinned to logical CPU 2. The book is pre-filled with 1,000,000 resting sell orders, then 1,000,000 buy orders each match one.
+
+> **Methodology:** single operations are shorter than the 100 ns `Stopwatch` resolution, so each timed sample covers **1,000 operations**. The percentiles are percentiles of *per-operation averages within a batch*, not of single calls. With 1,000 samples, p99.9 and above all equal the slowest batch. This harness does not measure allocations.
+
+Median of five runs, with the range across runs:
+
+| Metric | Tick-to-trade | Risk check alone |
+| :--- | ---: | ---: |
+| Min | 42.7 ns (40.2–45.8) | — |
+| Mean | 68.3 ns (64.9–76.8) | 8.9 ns (8.6–9.1) |
+| p50 | 65.2 ns (61.7–66.7) | 1.7 ns (1.7–1.7) |
+| p90 | 88.7 ns (85.6–99.7) | — |
+| p99 | 136 ns (109–254) | 8.2 ns (3.1–42.4) |
+| Slowest batch | 498 ns (436–1,000) | 6,756 ns (6,504–6,920) |
+| Standard deviation | 26.1 ns (23.4–57.3) | — |
+
+The risk check mean is far above its median because one batch per run is very slow and contributes most of the mean.
+
+---
+
+## 🌐 Level 3: End-to-End System (.NET 11)
+
+`Kafka producer (symbol key)` ➡️ `orders topic (6 partitions)` ➡️ `MatchingEngine` ➡️ `trades topic` ➡️ `TradeProcessor (binary COPY)` ➡️ `PostgreSQL` ➡️ `Redis ticker after commit`
+
+* The harness boots the Aspire AppHost in process, resolves the endpoints, runs the burst and shuts everything down. `BENCHMARK_MODE=true` keeps MarketMaker idle, uses Kafka and PostgreSQL without data volumes, and disables engine snapshots.
+* **50,000 orders** (25,000 trades, alternating buy and sell at one price) in a **median 1.84 s**: 37 µs of elapsed time per order.
+* Producing and flushing the orders took about 0.12 s of that.
+* **Trade → DB latency** is `InsertedAt - trade.Timestamp` read from PostgreSQL. `InsertedAt` is stamped by `clock_timestamp()` in the inserting statement, so it includes the `COPY` but not the commit flush. Under a burst this is mostly queueing time, so it says little about latency at a steady low rate.
+
+The pipeline includes delivery-confirmed offsets (`Acks.All` with idempotence), commit-then-publish to Redis and deterministic per-symbol partition keys.
+
+---
+
+## 🚀 Level 2: Internal Async Pipeline (.NET 11)
+
+`Protobuf parse` ➡️ `System.Threading.Channels` ➡️ `Engine thread` ➡️ `Order book match` ➡️ `Trade handed to a counting producer`
+
+* **1.74 M orders/s** (1.65–1.93), five runs
+* 500,000 orders in **0.288 s** (0.259–0.302), about 0.57 µs of elapsed time per order
+* Each run is short and includes JIT warm-up, so it reads lower than the engine thread measurement above.
+
+---
+
+## 🔬 Level 1: Micro-Benchmarks (BenchmarkDotNet, .NET 11)
+
+### 1. Matching engine core
+
+`MatchingBenchmark` runs 1,000 orders with random sides and prices from 90 to 109 (fixed seed). The time is per order.
+
+```text
+| Method      | OrderCount | Mean     | Error    | StdDev   | Allocated |
+|------------ |----------- |---------:|---------:|---------:|----------:|
+| MatchOrders | 1000       | 33.04 ns | 0.625 ns | 0.614 ns |         - |
+```
+
+`OrderBookBenchmark` rests half of the orders as sells, then matches them with buys at one price. The time is for the whole batch.
+
+```text
+| Method                          | OrderCount | Mean       | Error     | StdDev   | Allocated |
+|-------------------------------- |----------- |-----------:|----------:|---------:|----------:|
+| ProcessOrders_FullMatchScenario | 10000      |   247.3 us |   4.85 us |  9.90 us |      88 B |
+| ProcessOrders_FullMatchScenario | 100000     | 5,810.1 us | 105.21 us | 87.85 us |      88 B |
+```
+
+The 88 B is allocated per batch, not per order: it is the same at 10,000 and 100,000 orders. The 100,000-order time moved widely between runs (see the comparison above).
+
+---
+
+### 2. Struct pool vs. heap allocation (`OrderPoolBenchmark`)
+
+100,000 operations.
+
+```text
+| Method                            | Mean     | Ratio | Gen0     | Gen1     | Gen2     | Allocated |
+|---------------------------------- |---------:|------:|---------:|---------:|---------:|----------:|
+| FalconFX_StructPool_RentAndReturn | 175.9 us |  1.00 |        - |        - |        - |         - |
+| Traditional_Heap_Allocations      | 990.9 us |  5.64 | 201.1719 | 187.5000 | 187.5000 | 4000173 B |
+```
+
+The pool is about **5.6x faster** and allocates nothing, while the heap version allocates about 4 MB per batch. The `Gen0/1/2` columns are collections per 1,000 benchmark invocations. The two cases do different work (the pool reuses slots; the baseline keeps every object alive in a list).
+
+---
+
+### 3. Random number generation (`RandomGeneratorBenchmark`)
+
+```text
+| Method                | Mean     | Ratio | Allocated |
+|---------------------- |---------:|------:|----------:|
+| FalconFX_XorShift64   | 1.630 ns |  1.00 |         - |
+| Standard_RandomShared | 1.791 ns |  1.10 |         - |
+```
+
+`XorShift64` is about 10% faster than `Random.Shared` on .NET 11 (24% on .NET 10).
+
+---
+
+### 4. Gateway message parsing (`SpanParsingBenchmark`)
+
+Parsing a Redis message such as `EURUSD:10550` from UTF-8 bytes with a symbol pool, against `string.Split()`.
+
+```text
+| Method                         | Mean     | Ratio | Gen0   | Allocated |
+|------------------------------- |---------:|------:|-------:|----------:|
+| FalconFX_ZeroAlloc_SpanParsing | 18.68 ns |  1.00 |      - |         - |
+| Standard_StringSplit           | 28.37 ns |  1.52 | 0.0089 |     112 B |
+```
+
+Span parsing is about **1.5x faster** and allocates nothing once the symbol is pooled, against 112 B per message.
+
+---
+
+## Quality fixes: before / after (.NET 10)
+
+Measured 2026-11-29, earlier the same day, on .NET 10.0.15, Release. **Before** is commit `a9f75c5` plus the uncommitted work that preceded the quality, performance and security fixes; **after** includes those fixes. Both ran on the same machine with the same harness, in separate processes, alternating. Values are medians.
 
 ### Matching engine alone
 
-100,000 resting orders and 400,000 warm-up orders, then 3,000,000 timed orders alternating rest and match, submitted as fast as the queue accepts them. A stub producer confirms each trade immediately, so **Kafka and protobuf serialization are excluded**. The harness was a throwaway console project and is not part of the repository. Five runs per version; the throughput, pause and final working set rows without snapshots use nine.
+Same engine harness as above. Five runs per version; the throughput, pause and final working set rows without snapshots use nine.
 
 | Startup | Before | After |
 | :--- | ---: | ---: |
@@ -36,7 +243,7 @@ Measured 2026-11-29 on an Intel Core i7-12700H (20 logical CPUs, 31.8 GB), Windo
 
 ### Full pipeline (`--e2e`)
 
-50,000-order burst through Kafka, the engine, TradeProcessor and PostgreSQL; five runs per version. All ten runs persisted all 25,000 trades.
+50,000-order burst, five runs per version. All ten runs persisted all 25,000 trades.
 
 | Metric | Before: median (range) | After: median (range) |
 | :--- | ---: | ---: |
@@ -45,215 +252,35 @@ Measured 2026-11-29 on an Intel Core i7-12700H (20 logical CPUs, 31.8 GB), Windo
 | Trade → DB p50 | 173 ms (101–6,658) | 104 ms (68–3,129) |
 | Trade → DB p99 | 3,300 ms (2,785–9,445) | 3,118 ms (2,151–4,996) |
 
-**No difference can be concluded from these runs:** the ranges overlap and the spread is far larger than the gap between medians. The local setup has a single broker, so the cost of `Acks.All` with replicas is not measured. Both versions are well below the historical end-to-end figure further down.
+**No difference can be concluded from these runs:** the ranges overlap and the spread is far larger than the gap between medians.
 
 ---
 
-## ⚡ Executive Summary
+## About the older figures
 
-> The tables in Levels 0–3 are **historical figures measured on earlier code**. Current before/after numbers are in [Before / After Measurements](#before--after-measurements).
-
-| Test Level | Scope | Throughput | Time / Order | Memory Allocations |
-| :--- | :--- | :--- | :--- | :--- |
-| **Level 0: Advanced HFT Engine** | **Tick-to-Trade + Risk Check + CPU Pinning** | **~68,500,000 ops/sec** | **14.6 ns / order (amortized)** | **0 B (Zero-Alloc)** |
-| **Level 1: Micro-Benchmark (BDN)** | Pure C# OrderBook Algorithm | **~61,300,000 ops/sec** | **16.3 ns / order (amortized)** | **0 B (Zero-Alloc)** |
-| **Level 2: Internal Async Pipeline** | Protobuf SerDe + Channels + Thread | **~2,891,000 ops/sec** | **0.35 μs / order (amortized)** | Low Alloc |
-| **Level 3: Automated TRUE E2E System** | **Kafka Net + Engine + Postgres Binary COPY** | **~39,700 ops/sec** (5,558 - 66,500 observed) | **0.025 ms / order** (inverse throughput) | Persistent DB |
-
-> **Reading these numbers:** "Time / order" for Levels 0, 2 and 3 is *amortized* (elapsed wall time divided by the number of orders), i.e. the inverse of throughput. It is not a per-order request latency. Genuine per-trade latency for the E2E system is reported separately as p50/p95/p99 of `InsertedAt - trade.Timestamp` queried from PostgreSQL. `InsertedAt` is now stamped by PostgreSQL itself with `clock_timestamp()` in the `INSERT ... SELECT` that follows the binary `COPY`, so the metric is measured on the database server at insert time, just before `COMMIT`; it does not include the commit flush. Run-to-run variance is dominated by Docker host CPU/I/O contention.
-
----
-
-## 🎯 Level 0: Advanced HFT Micro-Latency & Tail Percentile Analysis
-
-Measures single-core end-to-end execution dynamics under CPU Thread Pinning (Core #2):  
-`Sequence Validation` ➡️ `Pre-Trade Risk Check` ➡️ `OrderBook Match` ➡️ `Trade Callback Execution`
-
-> **Methodology:** individual operations complete in far less than the ~100 ns `Stopwatch` resolution, so each timed sample covers **1,000 operations**. The percentiles below are therefore percentiles of *per-operation averages within a batch*, not of single calls. The current native thread is pinned with `SetThreadAffinityMask` (Windows); the pin stays in effect for the process lifetime.
-
-### 1. Pre-Trade Risk Check Micro-Benchmark (< 1 μs Target)
-* **Sample Batch Size:** 1,000,000 Orders (1,000 batches of 1,000 ops)
-* **Mean Risk Check Time:** **10.68 nanoseconds (0.0107 μs) / order**
-* **p50 (Median):** **1.20 ns**
-* **p99:** **6.20 ns**
-* **p99.999 (Tail):** **8,650.00 ns (8.65 μs)**
-* **Memory Allocation:** **0 B (Zero-Alloc Stack Execution)**
-
----
-
-### 2. Tick-to-Trade Latency & Tail Percentile Breakdown
-* **Single-Core Throughput (MPS):** **68,501,127 orders/sec**
-* **Total Processed Orders / Trades:** 1,000,000 / 1,000,000
-* **Sequence Gaps / Drop Rate:** **0 Drops (0% Message Loss)**
-
-```text
-=======================================================================
-LATENCY PERCENTILE BREAKDOWN (Tick-to-Trade, per-operation):
-  Min Latency:             13.20 ns (0.013 μs)
-  Mean Latency:            14.60 ns (0.015 μs)
-  p50 (Median):            13.60 ns (0.014 μs)
-  p90:                     15.00 ns (0.015 μs)
-  p99:                     38.20 ns (0.038 μs)
-  p99.9:                   254.00 ns (0.254 μs)
-  p99.99:                  254.00 ns (0.254 μs)
-  p99.999 (Tail Latency):  254.00 ns (0.254 μs)
-  Max Spike:               254.00 ns (0.254 μs)
-  Jitter (Std Dev):        ±8.82 ns (0.009 μs)
-=======================================================================
-```
-
-#### 📐 Analytical Metrics:
-* **Sub-Microsecond Execution:** 99.9% of batch-averaged orders process in **<= 254 nanoseconds**.
-* **Zero Jitter Boundary:** Up to `p99.9`, execution stays within ~0.25 μs without Garbage Collector interruption.
-
----
-
-## 🌐 Level 3: Automated TRUE End-to-End System Benchmark Results
-
-Measures the entire distributed ecosystem over physical network sockets & infrastructure:  
-`Kafka Network Producer (symbol key)` ➡️ `Kafka Topic (orders, 6 partitions)` ➡️ `MatchingEngine (dedicated thread, O(1) BBO, snapshots)` ➡️ `Kafka Topic (trades, symbol key)` ➡️ `TradeProcessor (Binary COPY)` ➡️ `PostgreSQL Bulk Persistence` ➡️ `Redis ticker after commit`
-
-* **Automated Orchestration:** `.NET Aspire AppHost` booted, tested, dynamic endpoints resolved, and shut down automatically in-process via `Aspire.Hosting.Testing`.
-* **PostgreSQL Binary COPY Protocol:** Implemented `NpgsqlBinaryImporter` (`COPY FROM STDIN BINARY`), persisting **25,000 trades** in a representative clean run (1.26 s total pipeline time, including Kafka produce/flush and consumer wait).
-* **True E2E System Throughput:** **39,685 orders / sec** in a representative clean run (observed range **5,558 - 66,500 orders / sec** across runs and host I/O conditions); the benchmark runs with the continuous MarketMaker disabled so it measures a controlled 50,000-order burst.
-* **Amortized Time / Order:** **0.025 milliseconds / order** (25 microseconds) — this is the inverse of throughput, **not** a per-order latency
-* **Trade → DB Latency Percentiles (representative clean run, from PostgreSQL):** **p50 13.247 ms | p95 31.165 ms | p99 33.895 ms**, computed as `InsertedAt - to_timestamp(trade.Timestamp)` over the persisted rows. `InsertedAt` is stamped by `clock_timestamp()` in the inserting statement, so these percentiles include the COPY but not the commit flush. Host CPU/I/O contention can move these numbers substantially between runs.
-* **Total Executed Batch:** 50,000 orders over network sockets (25,000 executed trades, alternating buy/sell at the same price)
-
-#### Durability changes affecting re-runs
-
-The figures above were measured before the current durability hardening. Re-running them now also exercises:
-
-- **Delivery-confirmed offsets** — offsets advance only across the contiguous prefix of orders whose trades the broker acknowledged (now `Acks.All` with idempotence); low-volume runs are capped by the last durable snapshot until the 5-second cadence fires.
-- **Atomic snapshots** — every 100,000 orders or 5 seconds the matching thread serializes the books into a buffer; a pool thread waits for delivery confirmations, then writes, fsyncs and renames the file.
-- **Commit-then-publish** — Redis publication is awaited after PostgreSQL commits, and TradeProcessor uses a 10-second shutdown flush grace.
-- **Deterministic symbol keys** — orders and trades use FNV-1a symbol hashes so all events for one instrument stay on a single partition (FIFO), removing cross-partition reordering that previously destabilized the E2E benchmark.
-- **Low-allocation matching** — value-type delivery tickets in a generation-checked ring, pooled delivery callbacks, reused `TradeExecuted`/`Message` objects and an open-addressed `PrimitiveOrderMap`. The Kafka client still allocates on consume and serialization.
-- **Runtime tuning** — Server GC (workstation GC in MarketMaker), TieredPGO and `GCLatencyMode.SustainedLowLatency`; optional `FALCONFX_PIN_CORE` affinity and thread-per-symbol sharding (no snapshots, requires `Engine:AllowVolatileSharding`).
-- **Persistence/edge** — value-type `TradeBatchRow` rows and synchronous Npgsql binary writer calls remove ~80k async continuations per 10k-row batch; SignalR MessagePack reduces WebSocket payload size.
-
-Treat the historical numbers above as a baseline; capture fresh measurements with the same machine, .NET version and commit when validating these changes.
-
----
-
-## 🚀 Level 2: Internal Async Pipeline Benchmark Results
-
-Measures internal execution:  
-`Protobuf Parse` ➡️ `System.Threading.Channels` ➡️ `EngineWorker dedicated thread (spin-then-park)` ➡️ `OrderBook Match with O(1) bitset BBO` ➡️ `Trade Serialization with delivery tickets`. The snapshot writer enumerates only populated price levels via the bitset, so its cost does not scale with the configured price range.
-
-* **Pipeline Throughput:** **2,891,382 orders / sec**
-* **Amortized Time / Order:** **0.35 microseconds / order** (346 nanoseconds, inverse throughput)
-* **Total Executed Batch:** 500,000 orders in **0.173 seconds**
-
----
-
-## 🔬 Level 1: Micro-Benchmarks (BenchmarkDotNet)
-
-### 1. Matching Engine Core (`OrderBookBenchmark`)
-
-Measures L2 OrderBook execution, matching, and removal performance across 100,000 orders.
-
-```text
-| Method                          | OrderCount | Mean       | Allocated |
-|-------------------------------- |----------- |-----------:|----------:|
-| ProcessOrders_FullMatchScenario | 10000      |   151.4 us |      96 B |
-| ProcessOrders_FullMatchScenario | 100000     | 1,629.7 us |      96 B |
-```
-
-#### 📐 Analytical Metrics:
-
-* **Throughput:**
-  $$\text{Throughput} = \frac{100,000 \text{ orders}}{0.0016297 \text{ s}} = \mathbf{61,359,759 \text{ orders/sec}}$$
-
-* **Single-Order Latency:**
-  $$\text{Latency} = \frac{1.6297 \text{ ms}}{100,000} = \mathbf{16.29 \text{ ns/order}}$$
-
-* **Memory Impact:**  
-  The inner execution loop is **0-Allocation**. The reported 96 bytes represents a single lambda delegate capture (`_ => tradeCount++`) at the benchmark execution boundary.
-
----
-
-### 2. Memory Pool vs. Heap Allocations (`OrderPoolBenchmark`)
-
-Compares FalconFX’s `OrderPool` (struct-based array recycling) against standard `new HeapObject()` allocations across 100,000 operations.
-
-```text
-| Method                            | Mean     | Ratio | Gen0     | Gen1     | Gen2     | Allocated |
-|---------------------------------- |---------:|------:|---------:|---------:|---------:|----------:|
-| FalconFX_StructPool_RentAndReturn | 241.3 us |  1.00 |        - |        - |        - |       0 B |
-| Traditional_Heap_Allocations      | 974.2 us |  4.04 | 226.5625 | 214.8438 | 210.9375 | 4000127 B |
-```
-
-#### 📐 Analysis:
-* **Speed:** StructPool is **4.04x faster** than Heap allocations.
-* **GC Impact:** Traditional heap allocations created **~4 MB of garbage** per 100,000 orders, triggering `Gen2 = 210` collections (Stop-the-World pauses).
-* **FalconFX Result:** `Gen0/1/2 = 0`, `Allocated = 0 B`. Stop-the-World GC pauses in the HFT execution path are completely eliminated.
-
----
-
-### 3. PRNG - Random Order Generation (`RandomGeneratorBenchmark`)
-
-Compares the synthetic order generator's `XorShift64` algorithm against standard .NET `Random.Shared`.
-
-```text
-| Method                | Mean      | Ratio | Allocated |
-|---------------------- |----------:|------:|----------:|
-| FalconFX_XorShift64   | 0.2781 ns |  1.00 |       0 B |
-| Standard_RandomShared | 0.6861 ns |  2.49 |       0 B |
-```
-
-#### 📐 Analysis:
-* **Sub-Nanosecond Speed:** `XorShift64` generates a random number in **0.278 ns** (278 picoseconds).
-* **2.49x faster** than `Random.Shared`. Ensures the `MarketMaker` service operates without CPU bottlenecks.
-
----
-
-### 4. Gateway Zero-Alloc Span Parsing (`SpanParsingBenchmark`)
-
-Compares Gateway Redis Pub/Sub message parsing (`"EURUSD:10550"`) using `Span<char>` + String Pool vs. standard `string.Split()`.
-
-```text
-| Method                         | Mean     | Ratio | Gen0   | Allocated |
-|------------------------------- |---------:|------:|-------:|----------:|
-| FalconFX_ZeroAlloc_SpanParsing | 16.77 ns |  1.00 | 0.0032 |      40 B |
-| Standard_StringSplit           | 32.69 ns |  1.95 | 0.0089 |     112 B |
-```
-
-#### 📐 Analysis:
-* **Speed:** `Span<char>` parsing is **1.95x faster**.
-* **Memory:** Allocations reduced from **112 B -> 40 B** (64% reduction). Gen0 GC pressure reduced by 64%.
-
----
-
-## 🎯 Key Architectural Takeaways
-
-1. **Deterministic Latency:** Zero-Alloc architecture eliminates Garbage Collection latency spikes.
-2. **High Single-Core Capacity:** The Matching Engine processes **68.5M+ orders/sec** with full Pre-Trade Risk Checks on a single dedicated CPU thread.
-3. **Hardware Efficiency:** Fully leverages RyuJIT, hardware TZCNT/LZCNT via `PriceLevelBitset`, and thread pinning.
-4. **Durability Without Reordering:** Contiguous delivery-confirmed watermarks, SHA-256-verified atomic snapshots and symbol-keyed partitions add crash safety while preserving strict per-instrument FIFO.
-5. **No Hot-Path Allocations:** Ring-buffer tickets, pooled callbacks, reused protobuf messages and the primitive order map keep Gen0 collections out of the matching loop.
+Earlier versions of this file reported 68.5 M orders/s tick-to-trade, 61.3 M orders/s for the order book, 2.89 M orders/s for the internal pipeline and about 39,700 orders/s end to end. Those came from older code and were not reproduced here. The quality fixes are not what separates the tick-to-trade figure: the code from just before them measured **10.7 M/s** (9.3–11.2) on this machine on the same day, and 5.6 ms for the 100,000-order book case against the old 1.63 ms. The cause of the gap is unknown. The old text remains in the git history.
 
 ---
 
 ## 🛠️ Reproducing These Results
 
 ```bash
-# Level 0 — HFT tick-to-trade, risk check, percentiles (no infrastructure needed)
+# Level 0: tick-to-trade, risk check, percentiles (no infrastructure needed)
 dotnet run -c Release --project tests/FalconFX.Benchmarks -- --hft
 
-# Level 2 — internal Protobuf + Channels pipeline
+# Level 2: internal Protobuf + Channels pipeline
 dotnet run -c Release --project tests/FalconFX.Benchmarks -- --real
 
-# Level 3 — full Aspire stack: Kafka + MatchingEngine + TradeProcessor + PostgreSQL
-# (requires Docker; boots and tears down the AppHost in-process).
-# BENCHMARK_MODE=true is set by the harness so MarketMaker stays idle, AppHost uses
+# Level 3: full Aspire stack, Kafka + MatchingEngine + TradeProcessor + PostgreSQL
+# (requires Docker; boots and tears down the AppHost in process).
+# The harness sets BENCHMARK_MODE=true so MarketMaker stays idle, AppHost uses
 # Kafka/PostgreSQL without data volumes (TRUNCATE never touches developer data), and
 # MatchingEngine disables on-disk snapshots so a stale snapshot cannot seek past the
 # fresh offsets of the next run.
 dotnet run -c Release --project tests/FalconFX.Benchmarks -- --e2e
 
-# Level 1 — BenchmarkDotNet micro-benchmarks
-dotnet run -c Release --project tests/FalconFX.Benchmarks
+# Level 1: BenchmarkDotNet micro-benchmarks. Answer 4 at the menu.
+dotnet run -c Release --project tests/FalconFX.Benchmarks -- --filter '*'
 ```
 
-> Never compare runs taken while other workloads (Docker builds, test suites, browsers) are active — CPU contention moves the tail percentiles far more than the median. Always report the machine, the .NET version and the benchmark commit alongside the numbers.
+> Never compare runs taken while other workloads (games, Docker builds, test suites, browsers) are active: CPU contention moves the tail percentiles far more than the median. Always report the machine, the .NET version and the benchmark commit alongside the numbers, and repeat each run.
