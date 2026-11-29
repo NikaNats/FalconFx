@@ -11,17 +11,27 @@ public class AppHostProgram
 
         var builder = DistributedApplication.CreateBuilder(args);
 
-        // 1. Kafka + Kafka UI
+        var benchmarkMode = string.Equals(
+            Environment.GetEnvironmentVariable("BENCHMARK_MODE"),
+            "true",
+            StringComparison.OrdinalIgnoreCase);
+
+        // 1. Kafka + Kafka UI. Development keeps the log on a volume: the engine's order book
+        //    snapshot refers to Kafka offsets and is only usable while that log survives.
         var kafka = builder.AddKafka("kafka")
             .WithEnvironment("KAFKA_HEAP_OPTS", "-Xms512m -Xmx1024m")
             .WithEnvironment("KAFKA_LOG4J_LOGGERS",
-                "kafka.controller=WARN,state.change.logger=WARN,kafka.log.LogLoader=WARN,kafka.coordinator.group=WARN")
-            .WithKafkaUI();
+                "kafka.controller=WARN,state.change.logger=WARN,kafka.log.LogLoader=WARN,kafka.coordinator.group=WARN");
+        if (!benchmarkMode)
+            kafka = kafka.WithDataVolume();
+        kafka = kafka.WithKafkaUI();
 
-        // 2. Postgres + PgAdmin
-        var postgres = builder.AddPostgres("postgres")
-            .WithDataVolume()
-            .WithPgAdmin();
+        // 2. Postgres + PgAdmin. Benchmarks must run against an ephemeral database so
+        //    TRUNCATE can never touch developer data; development keeps a durable volume.
+        var postgres = builder.AddPostgres("postgres");
+        if (!benchmarkMode)
+            postgres = postgres.WithDataVolume();
+        postgres = postgres.WithPgAdmin();
 
         var tradeDb = postgres.AddDatabase("trade-db");
 
@@ -29,10 +39,15 @@ public class AppHostProgram
         var redis = builder.AddRedis("redis")
             .WithRedisCommander();
 
-        // 4. Matching Engine
+        // 4. Matching Engine. In benchmark/E2E runs Kafka and PostgreSQL are ephemeral, so
+        //    a snapshot left in the service's bin folder would seek past fresh offsets on the
+        //    next run. Disable snapshots for those runs via the same BENCHMARK_MODE flag.
         var matchingEngine = builder.AddProject<FalconFX_MatchingEngine>("matching-engine")
             .WithReference(kafka)
             .WaitFor(kafka);
+
+        if (benchmarkMode)
+            matchingEngine = matchingEngine.WithEnvironment("BENCHMARK_MODE", "true");
 
         // 5. Market Maker
         var marketMaker = builder.AddProject<FalconFX_MarketMaker>("market-maker")
@@ -41,10 +56,7 @@ public class AppHostProgram
             .WaitFor(matchingEngine);
 
         // Only force idle mode when the clean E2E benchmark is running
-        if (string.Equals(
-                Environment.GetEnvironmentVariable("BENCHMARK_MODE"),
-                "true",
-                StringComparison.OrdinalIgnoreCase))
+        if (benchmarkMode)
             marketMaker = marketMaker.WithEnvironment("BENCHMARK_MODE", "true");
 
         // 6. Trade Processor
