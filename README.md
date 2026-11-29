@@ -52,7 +52,7 @@ flowchart LR
     dashboard[Aspire Dashboard<br/><sub>Observability: Metrics, Traces, Logs</sub>]
 
     %% RELATIONSHIPS
-    user -->|Submits orders via gRPC (JWT in production)| engine
+    user -->|"Submits orders via gRPC (JWT in production)"| engine
 
     marketmaker -->|Produces orders| kafka
     kafka -->|Streams orders| engine
